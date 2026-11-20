@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bacnh85/yardmaster/internal/config"
 	"github.com/bacnh85/yardmaster/internal/zcode"
 )
 
@@ -77,6 +78,8 @@ func quotaSource(baseURL string) string {
 		return "openrouter"
 	case "ollama.com":
 		return "ollama"
+	case "chatgpt.com":
+		return "codex" // ChatGPT plan windows; api.openai.com has no per-key usage API
 	}
 	return ""
 }
@@ -90,6 +93,7 @@ var billingPaths = map[string]string{
 	"opencode":    "/zen/go/v1/usage",
 	"openrouter":  "/api/v1/credits",
 	"ollama":      "/api/usage",
+	"codex":       codexUsagePath,
 }
 
 // startPlanBillingPath is the start-plan credits-plane endpoint on zcode.z.ai
@@ -590,7 +594,99 @@ func fetchOllamaQuota(ctx context.Context, quotaURL, key string) (*QuotaAccount,
 	}, nil
 }
 
+// codexUsagePath is the ChatGPT plan-usage endpoint on chatgpt.com (the Codex
+// backend origin; live-verified shape 2026-11-19 — see fetchCodexQuota).
+// codexUsageAuth marks the source whose credential is an OAuth account rather
+// than an API key: buildQuotaReport walks p.Auth.OAuth for it instead of
+// p.Auth.Keys.
+const (
+	codexUsagePath = "/backend-api/wham/usage"
+	codexUsageAuth = "codex"
+)
+
 const quotaTTL = 60 * time.Second
+
+// cxUsage mirrors GET https://chatgpt.com/backend-api/wham/usage — the reading
+// behind Codex CLI's rate-limit pill and the account/rateLimits/read call
+// (shape measured 2026-11-19 against a Plus account, Codex CLI 0.170.0).
+// Windows are PERCENT consumed ("used_percent"), so they map to the pct unit.
+// reset_at is epoch SECONDS (QuotaWindow.ResetAt is ms), reset_after_seconds
+// is the same instant relative — reset_at wins when both are present.
+// credits.balance and rate_limit_reset_credits are deliberately not decoded:
+// a bare balance cannot fill a used/cap bar (no plan allowance is exposed) and
+// a reset-credit count is not a usage window — both would be fabricated data.
+type cxUsage struct {
+	RateLimit struct {
+		PrimaryWindow   *cxWindow `json:"primary_window"`   // 5-hour
+		SecondaryWindow *cxWindow `json:"secondary_window"` // weekly
+	} `json:"rate_limit"`
+}
+
+type cxWindow struct {
+	UsedPercent       float64 `json:"used_percent"`
+	ResetAfterSeconds int64   `json:"reset_after_seconds"`
+	ResetAt           int64   `json:"reset_at"` // epoch seconds
+}
+
+// cxPctWindow converts one usage window. An absent window is nil — same
+// invariant as every other fetcher: never a fabricated 0%. A genuine
+// {used_percent: 0} fresh window does render as 0%.
+func cxPctWindow(w *cxWindow) *QuotaWindow {
+	if w == nil {
+		return nil
+	}
+	reset := int64(0)
+	switch {
+	case w.ResetAt > 0:
+		reset = w.ResetAt * 1000 // seconds → ms
+	case w.ResetAfterSeconds > 0:
+		reset = time.Now().Add(time.Duration(w.ResetAfterSeconds) * time.Second).UnixMilli()
+	}
+	return &QuotaWindow{
+		Used:     w.UsedPercent,
+		Cap:      100,
+		Unit:     "pct",
+		Exceeded: w.UsedPercent >= 100,
+		ResetAt:  reset,
+	}
+}
+
+// fetchCodexQuota reads the ChatGPT plan's usage windows for one Codex OAuth
+// account. Auth is the pool's live access token (never the stored seed when a
+// fresh one exists) plus the account id header, with the Codex client identity
+// the backend expects — the same header set codexCatalog uses for /codex/models.
+// accountID may be empty: a personal account needs no header, and the backend
+// answers 401 rather than silently serving someone else's usage.
+func fetchCodexQuota(ctx context.Context, quotaURL, token, accountID string) (*QuotaAccount, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, quotaURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("originator", "codex_cli_rs")
+	req.Header.Set("User-Agent", "codex_cli_rs/"+codexModelsVersion)
+	if accountID != "" {
+		req.Header.Set("chatgpt-account-id", accountID)
+	}
+	resp, err := quotaClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	var body cxUsage
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		return nil, err
+	}
+	return &QuotaAccount{
+		FiveHour: cxPctWindow(body.RateLimit.PrimaryWindow),
+		Weekly:   cxPctWindow(body.RateLimit.SecondaryWindow),
+	}, nil
+}
 
 var (
 	quotaMu       sync.Mutex
@@ -680,7 +776,12 @@ func (s *Server) buildQuotaReport() []ProviderQuota {
 	var order []string
 	for _, p := range s.Proxy.Reg.Config().Providers {
 		src := quotaSource(p.BaseURL)
-		if src == "" || p.Disabled || len(p.Auth.Keys) == 0 {
+		if src == "" || p.Disabled {
+			continue
+		}
+		// OAuth sources (codex) bill a subscription account, not a key; API-key
+		// sources bill a credential. A provider with neither has nothing to ask.
+		if len(p.Auth.Keys) == 0 && !(src == codexUsageAuth && len(p.Auth.OAuth) > 0) {
 			continue
 		}
 		g := groups[src]
@@ -701,6 +802,10 @@ func (s *Server) buildQuotaReport() []ProviderQuota {
 			} else {
 				origin = "https://api.z.ai" + billingPaths["zai"] // monitor endpoint lives on api.z.ai, even for ultra-route providers
 			}
+		}
+		if src == codexUsageAuth {
+			s.codexQuotaAccounts(g.pq, g.fetched, p)
+			continue
 		}
 		for i, key := range p.Auth.Keys {
 			if i < len(p.Auth.KeyDisabled) && p.Auth.KeyDisabled[i] {
@@ -756,6 +861,52 @@ func (s *Server) buildQuotaReport() []ProviderQuota {
 }
 
 // ---- quota-aware routing (skip exhausted providers) ----
+
+// codexQuotaAccounts appends one usage row per enabled Codex OAuth account on
+// p. The credential is the pool's live access token — the same source dispatch
+// and codexCatalog use, so an expired account refreshes here instead of showing
+// a stale-window error. The stored seed is the fallback when the pool has no
+// entry; like dispatch, a token that upstream rejects is reported, never hidden.
+// Accounts already fetched are skipped: several provider entries can share one
+// ChatGPT account, and the usage endpoint is per account.
+func (s *Server) codexQuotaAccounts(pq *ProviderQuota, fetched map[string]bool, p *config.Provider) {
+	for _, a := range p.Auth.OAuth {
+		if a.Disabled || a.Kind != codexAccountKind {
+			continue
+		}
+		if fetched[a.Name] {
+			continue
+		}
+		fetched[a.Name] = true
+		var token string
+		if s.Proxy != nil && s.Proxy.Pool != nil {
+			if t, err := s.Proxy.Pool.Token(context.Background(), p.Name, a.Name); err == nil {
+				token = t
+			}
+		}
+		acct := &QuotaAccount{Label: a.Name, Suffix: suffix(a.Name)}
+		if token == "" {
+			token = a.AccessTok // pool cold or refresh failed: try the stored seed
+		}
+		if token == "" {
+			acct.Err = "no access token — sign in again"
+			pq.Accounts = append(pq.Accounts, *acct)
+			continue
+		}
+		origin := "https://chatgpt.com" + codexUsagePath
+		if u, err := url.Parse(p.BaseURL); err == nil && u.Host != "" {
+			origin = u.Scheme + "://" + u.Host + billingPaths[codexUsageAuth]
+		}
+		got, err := fetchCodexQuota(context.Background(), origin, token, a.AccountID)
+		if got != nil {
+			acct.FiveHour, acct.Weekly = got.FiveHour, got.Weekly
+		}
+		if err != nil {
+			acct.Err = err.Error()
+		}
+		pq.Accounts = append(pq.Accounts, *acct)
+	}
+}
 
 // exhaustedMu guards the exhausted-provider set the proxy's QuotaExhausted
 // hook reads (its own lock — the quota cache lock must never be held while

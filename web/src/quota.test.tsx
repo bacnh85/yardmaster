@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { renderToString } from "react-dom/server";
 import { fmtResetIn, QuotaWindow, QuotaAccount } from "./api";
-import { pct, monthlyWindow, isQuotaProvider, QuotaTable } from "./tabs/QuotaTab";
+import { pct, monthlyWindow, isQuotaProvider, QuotaTable, ellipsis } from "./tabs/QuotaTab";
 
 const mins = (n: number) => Date.now() + n * 60000;
 
@@ -60,6 +60,8 @@ describe("isQuotaProvider", () => {
     ["https://opencode.ai", false],
     ["https://ollama.com", true],
     ["https://ollama.com/v1", true],
+    ["https://chatgpt.com/backend-api/codex", true], // ChatGPT plan windows
+    ["https://api.openai.com/v1", false], // platform keys expose no usage API
     ["https://api.example.com/v1", false],
     ["", false],
     ["not a url", false],
@@ -72,18 +74,18 @@ describe("QuotaTable key display", () => {
   const acct = (label: string, suffix: string): QuotaAccount => ({ label, suffix });
 
   it("exposes the suffix in every account cell (title + sr-only) so AT/touch keep the disambiguator", () => {
-    const html = renderToString(<QuotaTable accounts={[acct("Key 1", "ab12cd")]} />);
-    expect(html).toContain('title="key …ab12cd"');
+    const html = renderToString(<QuotaTable accounts={[acct("Key 1", "…ab12cd")]} />);
+    expect(html).toContain('title="Key 1 …ab12cd"');
     expect(html).toContain('class="sr-only"');
   });
 
   it("shows the suffix VISIBLY only when another account in the group shares the label", () => {
-    const dup = renderToString(<QuotaTable accounts={[acct("Key 1", "ab12cd"), acct("Key 1", "ef34gh")]} />);
-    expect(dup).toContain('title="key …ab12cd"');
-    expect(dup).toContain('title="key …ef34gh"');
+    const dup = renderToString(<QuotaTable accounts={[acct("Key 1", "…ab12cd"), acct("Key 1", "…ef34gh")]} />);
+    expect(dup).toContain('title="Key 1 …ab12cd"');
+    expect(dup).toContain('title="Key 1 …ef34gh"');
     expect(dup.match(/mono faint/g)?.length).toBe(2); // both duplicate rows get the visible suffix
 
-    const unique = renderToString(<QuotaTable accounts={[acct("Key 1", "ab12cd")]} />);
+    const unique = renderToString(<QuotaTable accounts={[acct("Key 1", "…ab12cd")]} />);
     expect(unique).not.toContain("mono faint"); // unique label stays label-only
   });
 
@@ -106,5 +108,21 @@ describe("QuotaTable key display", () => {
     expect(html).toContain("resets");
     expect(html).toContain("4h");
     expect(html).not.toContain("$67");
+  });
+});
+
+describe("ellipsis", () => {
+  // server suffix() already returns "…nh.com"; a second prefix rendered every
+  // quota row as "……" (visible + sr-only) until this helper
+  it("never doubles the server's leading ellipsis", () => {
+    expect(ellipsis("…nh.com")).toBe("…nh.com");
+    expect(ellipsis("nh.com")).toBe("…nh.com");
+    expect(ellipsis("")).toBe("…");
+  });
+
+  it("QuotaTable renders a single ellipsis for a real server suffix", () => {
+    const html = renderToString(<QuotaTable accounts={[{ label: "OCX", suffix: "…nh.com" }]} />);
+    expect(html).not.toContain("……");
+    expect(html).toContain("…nh.com");
   });
 });

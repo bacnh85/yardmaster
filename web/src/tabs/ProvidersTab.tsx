@@ -4,7 +4,7 @@ import { useApi, usePoll, useSorted } from "../hooks";
 import { Confirm, Empty, ErrorBanner, Modal, PageHead, Skeleton, toast } from "../components";
 import { IconEdit, IconPlay, IconX } from "../icons";
 import { Playground, type PgTarget } from "../Playground";
-import { QuotaTable, isQuotaProvider } from "./QuotaTab";
+import { QuotaTable, isQuotaProvider, ellipsis } from "./QuotaTab";
 import { REGISTRY, RegistryProvider, RegistryEntry, entryFor, wireFamily, cmdPlan, planLadder, normPlan, CmdPlan, registryFor } from "../presets";
 
 interface ProviderForm {
@@ -1182,9 +1182,9 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
           const rowKey = row.targets.map((t) => `${t.p.name}:${t.idx}`).join("|"); // unique even with duplicate suffixes
           return (
             <div key={rowKey} className="provider-meta" style={{ borderTop: "1px solid var(--line)", padding: "8px 0" }}>
-              <span title={`key …${row.suffix}`}>
+              <span title={`key ${ellipsis(row.suffix)}`}>
                 {row.label || "key"}
-                <span className="sr-only"> key …{row.suffix}</span>
+                <span className="sr-only"> key {ellipsis(row.suffix)}</span>
               </span>
               {row.targets.every((t) => t.p.disabled) && <span className="badge warn">disabled</span>}
               {row.disabled && <span className="badge warn" title="dispatch skips this key">connection disabled</span>}

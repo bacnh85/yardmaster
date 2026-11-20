@@ -5,6 +5,11 @@ import { Empty, ErrorBanner, PageHead } from "../components";
 /** Percent used of a usage window (0 when absent/uncapped). */
 export const pct = (w?: QuotaWindow) => (!w || w.cap <= 0 ? 0 : Math.min(100, Math.round((w.used / w.cap) * 100)));
 
+/** Server suffix() already carries its leading ellipsis ("…nh.com") — never
+ *  prefix another, or every row renders "……". Tolerates a suffix without one
+ *  so an older server build still reads correctly. */
+export const ellipsis = (s: string) => (s.startsWith("…") ? s : `…${s}`);
+
 /** Monthly allowance as a bar-ready window: cap = plan total (identified from
  *  the account's window caps), used = total − remaining. Undefined when the
  *  plan total is unknown. Monthly resets on the account's billing-cycle date,
@@ -14,7 +19,7 @@ export const monthlyWindow = (a: QuotaAccount): QuotaWindow | undefined =>
     ? { used: Math.max(0, a.monthly_total - a.monthly_credits), cap: a.monthly_total }
     : undefined;
 
-const SOURCE_LABEL: Record<string, string> = { commandcode: "Command Code", deepseek: "DeepSeek", zai: "Z.AI GLM Coding Plan", opencode: "OpenCode Go", openrouter: "OpenRouter", ollama: "Ollama Cloud" };
+const SOURCE_LABEL: Record<string, string> = { commandcode: "Command Code", deepseek: "DeepSeek", zai: "Z.AI GLM Coding Plan", opencode: "OpenCode Go", openrouter: "OpenRouter", ollama: "Ollama Cloud", codex: "OpenAI Codex (ChatGPT plan)" };
 
 /** Client mirror of the server matcher (internal/server/quota.go quotaSource).
  *  host (not hostname) keeps the port in play, matching Go's url.Host compare. */
@@ -24,7 +29,8 @@ export const isQuotaProvider = (base_url: string) => {
     const p = new URL(base_url).pathname.toLowerCase();
     return h === "api.commandcode.ai" || h === "api.deepseek.com" || h === "api.z.ai" || h === "zcode.z.ai"
       || (h === "opencode.ai" && p.includes("/go/")) // zen/go/v1 = Go subscription; plain zen/v1 has no usage API
-      || h === "openrouter.ai" || h === "ollama.com";
+      || h === "openrouter.ai" || h === "ollama.com"
+      || h === "chatgpt.com"; // plan windows; api.openai.com keys have no usage API
   } catch { return false; }
 };
 
@@ -76,10 +82,11 @@ export function QuotaTable({ accounts }: { accounts: QuotaAccount[] }) {
           {accounts.map((a, i) => (
             <tr key={`${i}-${a.label}-${a.suffix}`}>
               <td>
-                <span title={`key …${a.suffix}`}>
+                {/* codex rows are OAuth accounts, not API keys — the suffix is the account name */}
+                <span title={`${a.label} ${ellipsis(a.suffix)}`}>
                   {a.label}
-                  {dupLabels.has(a.label) && <span className="mono faint"> …{a.suffix}</span>}
-                  <span className="sr-only"> key …{a.suffix}</span>
+                  {dupLabels.has(a.label) && <span className="mono faint"> {ellipsis(a.suffix)}</span>}
+                  <span className="sr-only"> {ellipsis(a.suffix)}</span>
                 </span>
                 {a.limited && <span className="badge warn" title="provider reports this account as rate-limited">limited</span>}
                 {a.err && <div className="field-err">{a.err}</div>}
@@ -116,7 +123,7 @@ export function QuotaTab() {
       {error && <ErrorBanner msg={error} onRetry={reload} />}
       {loading && quotas.length === 0 && <div className="faint" style={{ padding: 8 }}>loading…</div>}
       {!loading && quotas.length === 0 && !error && (
-        <Empty>no providers expose usage yet — connect Command Code, DeepSeek, Z.AI or OpenCode Go under Providers</Empty>
+        <Empty>no providers expose usage yet — connect Command Code, DeepSeek, Z.AI, OpenCode Go or an OpenAI Codex subscription under Providers</Empty>
       )}
       {quotas.map((g) => (
         <div className="card" key={g.source} style={{ marginBottom: 16 }}>

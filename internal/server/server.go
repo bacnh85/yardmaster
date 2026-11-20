@@ -1614,6 +1614,8 @@ func (s *Server) handleAccountMutate(w http.ResponseWriter, r *http.Request, res
 			fmt.Printf("accounts: delete tokens %s/%s: %v\n", name, acct, err)
 		}
 	}
+	// a removed/disabled account must lose its usage row now, not next minute
+	s.invalidateQuotaReport()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }

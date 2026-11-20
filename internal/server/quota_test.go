@@ -427,6 +427,8 @@ func TestQuotaSourceMatcher(t *testing.T) {
 		"http://OpenRouter.AI/api/v1":            "openrouter", // case-insensitive host
 		"https://ollama.com":                     "ollama",
 		"https://ollama.com/v1":                  "ollama",
+		"https://chatgpt.com/backend-api/codex":  "codex",
+		"https://api.openai.com/v1":              "", // platform keys have no per-key usage API
 		"https://api.example.com/v1":             "",
 		"not a url":                              "",
 	}
@@ -968,5 +970,194 @@ func TestQuotaDisabledConnectionHidden(t *testing.T) {
 	disable(0, false)
 	if n := count(); n != 1 {
 		t.Fatalf("after re-enable: %d accounts, want 1", n)
+	}
+}
+
+// TestFetchCodexQuota parses the /backend-api/wham/usage shape (measured
+// 2026-11-19 against a Plus account): percent windows map to pct units,
+// reset_at is epoch SECONDS and must land as ms, and an absent window stays
+// nil — never a fabricated 0%.
+func TestFetchCodexQuota(t *testing.T) {
+	orig := quotaClient
+	t.Cleanup(func() { quotaClient = orig })
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// the backend identifies callers by the Codex client identity
+		if r.Header.Get("Authorization") != "Bearer tok-1" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("chatgpt-account-id") != "acct-9" {
+			t.Errorf("chatgpt-account-id = %q", r.Header.Get("chatgpt-account-id"))
+		}
+		if r.Header.Get("originator") != "codex_cli_rs" {
+			t.Errorf("originator = %q", r.Header.Get("originator"))
+		}
+		fmt.Fprint(w, `{"plan_type":"plus",`+
+			`"rate_limit":{`+
+			`"primary_window":{"used_percent":79,"limit_window_seconds":18000,"reset_after_seconds":4854,"reset_at":1795094623},`+
+			`"secondary_window":{"used_percent":13,"limit_window_seconds":604800,"reset_after_seconds":573641,"reset_at":1795663411}},`+
+			`"credits":{"has_credits":false,"unlimited":false,"balance":"0"},`+
+			`"rate_limit_reset_credits":{"available_count":1,"applicable_available_count":0}}`)
+	}))
+	defer up.Close()
+	quotaClient = up.Client()
+
+	acct, err := fetchCodexQuota(context.Background(), up.URL, "tok-1", "acct-9")
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if w := acct.FiveHour; w == nil || w.Used != 79 || w.Cap != 100 || w.Unit != "pct" ||
+		w.Exceeded || w.ResetAt != 1795094623000 {
+		t.Errorf("FiveHour = %+v, want 79%% pct resetting at 1795094623000", w)
+	}
+	if w := acct.Weekly; w == nil || w.Used != 13 || w.Unit != "pct" || w.Exceeded {
+		t.Errorf("Weekly = %+v", w)
+	}
+	// a bare currency balance is not a cap: nothing may be fabricated for it
+	if acct.MonthlyCredits != nil || acct.MonthlyTotal != 0 || acct.Monthly != nil {
+		t.Errorf("monthly fabricated from credits.balance: %+v", acct)
+	}
+
+	// exhausted primary: 100% flags exceeded; reset_after_seconds is the
+	// fallback instant when reset_at is absent; an absent window stays nil
+	full := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"rate_limit":{"primary_window":{"used_percent":100,"reset_after_seconds":3600}}}`)
+	}))
+	defer full.Close()
+	quotaClient = full.Client()
+	acct, err = fetchCodexQuota(context.Background(), full.URL, "tok", "")
+	if err != nil {
+		t.Fatalf("fetch full: %v", err)
+	}
+	w := acct.FiveHour
+	if w == nil || !w.Exceeded {
+		t.Fatalf("FiveHour = %+v, want exceeded", w)
+	}
+	if d := time.Until(time.UnixMilli(w.ResetAt)); d < 3500*time.Second || d > 3700*time.Second {
+		t.Errorf("reset fallback = %v away, want ~1h", d)
+	}
+	if acct.Weekly != nil {
+		t.Errorf("absent secondary window must be nil, got %+v", acct.Weekly)
+	}
+
+	// a genuine fresh 0% window renders as 0%, not as no-data
+	zero := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"rate_limit":{"primary_window":{"used_percent":0}}}`)
+	}))
+	defer zero.Close()
+	quotaClient = zero.Client()
+	acct, err = fetchCodexQuota(context.Background(), zero.URL, "tok", "")
+	if err != nil {
+		t.Fatalf("fetch zero: %v", err)
+	}
+	if w := acct.FiveHour; w == nil || w.Used != 0 || w.Exceeded || w.ResetAt != 0 {
+		t.Errorf("FiveHour = %+v, want a real 0%% window with no reset", w)
+	}
+}
+
+// TestQuotaEndpointCodex drives the full handler path for a Codex provider:
+// the account row comes from OAuth (there are no API keys), the fetch targets
+// the ChatGPT usage path on the provider origin, and the account name is the
+// label. A second entry sharing the same account must not double-fetch.
+func TestQuotaEndpointCodex(t *testing.T) {
+	hits := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/backend-api/wham/usage" {
+			t.Errorf("upstream path %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer seed-tok" {
+			t.Errorf("Authorization %q", r.Header.Get("Authorization"))
+		}
+		fmt.Fprint(w, `{"plan_type":"plus","rate_limit":{`+
+			`"primary_window":{"used_percent":42,"reset_at":1795094623},`+
+			`"secondary_window":{"used_percent":7,"reset_at":1795663411}}}`)
+	}))
+	defer up.Close()
+	resetQuotaCache(t, &hits, up.URL)
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	codexBase := "https://chatgpt.com/backend-api/codex"
+	acct := func(name string, disabled bool) *config.OAuthAcct {
+		return &config.OAuthAcct{
+			Name: name, Kind: "codex", AccessTok: "seed-tok", AccountID: "acct-1",
+			ExpiresAt: time.Now().Add(time.Hour).Unix(), Disabled: disabled,
+		}
+	}
+	cfg := &config.Config{
+		Listen: ":0",
+		Keys:   []*config.Key{{Key: "ar-agent", Name: "pi", Allow: []string{"*"}}},
+		Providers: []*config.Provider{
+			{Name: "openai-codex", BaseURL: codexBase, Wire: "responses", Preset: "openai-codex",
+				Auth: config.AuthConf{Type: "oauth", OAuth: []*config.OAuthAcct{
+					acct("work", false), acct("idle", true),
+				}}},
+			// second entry on the same ChatGPT account: one usage row, not two
+			{Name: "openai-codex-claude", BaseURL: codexBase, Wire: "anthropic", Preset: "openai-codex",
+				Auth: config.AuthConf{Type: "oauth", OAuth: []*config.OAuthAcct{acct("work", false)}}},
+			// platform API keys expose no per-key usage: never a quota row
+			{Name: "openai", BaseURL: "https://api.openai.com/v1", Wire: "openai", Preset: "openai",
+				Auth: config.AuthConf{Type: "static", Keys: []string{"sk-proj-notquota"}}},
+			// no OAuth accounts at all → nothing to ask
+			{Name: "codex-empty", BaseURL: codexBase, Wire: "responses", Preset: "openai-codex"},
+		},
+	}
+	cfg.Defaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	reg := provider.New(cfg)
+	p := proxy.NewProxy(reg, st, cfg.CostFor)
+	pool := auth.NewOAuthPool(st)
+	t.Cleanup(pool.Close)
+	pool.RegisterConfig(cfg)
+	p.Pool = pool
+	srv := New(p, auth.NewKeyStore(cfg.Keys), st, "", "secretpw", "test")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest("GET", ts.URL+"/admin/api/quota", nil)
+	req.SetBasicAuth("x", "secretpw")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	var out struct {
+		Quotas []ProviderQuota `json:"quotas"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("bad json: %v\n%s", err, b)
+	}
+	if len(out.Quotas) != 1 || out.Quotas[0].Source != "codex" {
+		t.Fatalf("quotas: %+v (openai platform keys must not produce a group)", out.Quotas)
+	}
+	g := out.Quotas[0]
+	if len(g.Providers) != 2 || g.Providers[0] != "openai-codex" || g.Providers[1] != "openai-codex-claude" {
+		t.Errorf("providers %v", g.Providers)
+	}
+	if len(g.Accounts) != 1 {
+		t.Fatalf("want 1 account (shared + disabled skipped), got %d: %s", len(g.Accounts), b)
+	}
+	a := g.Accounts[0]
+	if a.Label != "work" || a.Err != "" {
+		t.Errorf("account: label=%q err=%q", a.Label, a.Err)
+	}
+	if a.FiveHour == nil || a.FiveHour.Used != 42 || a.FiveHour.ResetAt != 1795094623000 {
+		t.Errorf("five_hour %+v, want 42%% at 1795094623000", a.FiveHour)
+	}
+	if a.Weekly == nil || a.Weekly.Used != 7 {
+		t.Errorf("weekly %+v", a.Weekly)
+	}
+	if strings.Contains(string(b), "seed-tok") {
+		t.Fatal("access token leaked in response")
+	}
+	if hits != 1 {
+		t.Errorf("upstream fetches %d, want 1 (account deduped across entries)", hits)
 	}
 }
