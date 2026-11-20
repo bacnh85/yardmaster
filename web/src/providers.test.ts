@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EMPTY_FORM, providerBody, providerUpdateBody, rowToForm, groupFor, connectedCount, connRows, labelWithCode, familyFor, serveTargetModels, bulkNextModels, effectiveCap, capIds, withCurated, toggleModels, isCuratedModel, canonModelId, connSeedPlan, planTargetsToWrite } from "./tabs/ProvidersTab";
+import { EMPTY_FORM, providerBody, providerUpdateBody, rowToForm, groupFor, connectedCount, connRows, labelWithCode, familyFor, serveTargetModels, bulkNextModels, effectiveCap, capIds, withCurated, toggleModels, isCuratedModel, canonModelId, connSeedPlan, planTargetsToWrite, accountProbeIndex } from "./tabs/ProvidersTab";
 import { REGISTRY, registryFor, entryFor, wireFamily, presetToForm, cmdPlan, olPlan, planLadder, normPlan } from "./presets";
 import type { CatalogModel, ProviderRow } from "./api";
 import type { ConnRow } from "./tabs/ProvidersTab";
@@ -106,7 +106,7 @@ describe("zai preset defaults", () => {
     expect(d.body_overrides).toEqual({ speed: "fast" });
   });
   it("only zai, qwen and classifier entries carry defaults — others create bare providers", () => {
-    for (const r of REGISTRY.filter((r) => r.id !== "zai" && r.id !== "zai-start" && r.id !== "qwen")) {
+    for (const r of REGISTRY.filter((r) => r.id !== "zai" && r.id !== "zai-start" && r.id !== "qwen" && r.id !== "openai" && r.id !== "openai-codex")) {
       for (const e of r.entries) {
         if (e.wire === "classifier") continue; // curated jev ids ship as defaults
         expect(e.defaults).toBeUndefined();
@@ -124,10 +124,10 @@ const baseRow: ProviderRow = {
 describe("prefix registry", () => {
   it("every registry provider carries a short routing prefix", () => {
     expect(REGISTRY.map((r) => [r.id, r.prefix])).toEqual([
-      ["opencode-go", "ocg"], ["deepseek", "ds"], ["zai", "zai"], ["zai-start", "zai-start"], ["cmdcode", "cmd"], ["openrouter", "or"], ["typesafe", "jev"], ["ollama", "ol"], ["nvidia", "nv"], ["qwen", "qw"], ["copilot", "cp"],
+      ["opencode-go", "ocg"], ["deepseek", "ds"], ["zai", "zai"], ["zai-start", "zai-start"], ["cmdcode", "cmd"], ["openrouter", "or"], ["typesafe", "jev"], ["ollama", "ol"], ["nvidia", "nv"], ["qwen", "qw"], ["copilot", "cp"], ["openai", "oa"], ["openai-codex", "ocx"],
     ]);
     expect(REGISTRY.map((r) => [r.id, r.code])).toEqual([
-      ["opencode-go", "OCG"], ["deepseek", "DS"], ["zai", "ZAI"], ["zai-start", "ZAIS"], ["cmdcode", "CC"], ["openrouter", "OR"], ["typesafe", "TS"], ["ollama", "OL"], ["nvidia", "NV"], ["qwen", "QW"], ["copilot", "CP"],
+      ["opencode-go", "OCG"], ["deepseek", "DS"], ["zai", "ZAI"], ["zai-start", "ZAIS"], ["cmdcode", "CC"], ["openrouter", "OR"], ["typesafe", "TS"], ["ollama", "OL"], ["nvidia", "NV"], ["qwen", "QW"], ["copilot", "CP"], ["openai", "OA"], ["openai-codex", "OCX"],
     ]);
   });
 });
@@ -153,7 +153,7 @@ describe("registry", () => {
   });
 
   it("has the providers the product must support", () => {
-    expect(REGISTRY.map((r) => r.id).sort()).toEqual(["cmdcode", "copilot", "deepseek", "nvidia", "ollama", "opencode-go", "openrouter", "qwen", "typesafe", "zai", "zai-start"]);
+    expect(REGISTRY.map((r) => r.id).sort()).toEqual(["cmdcode", "copilot", "deepseek", "nvidia", "ollama", "openai", "openai-codex", "opencode-go", "openrouter", "qwen", "typesafe", "zai", "zai-start"]);
     const zen = REGISTRY.find((r) => r.id === "opencode-go")!;
     expect(zen.entries).toHaveLength(3); // one config provider per wire family
     for (const e of zen.entries) {
@@ -203,6 +203,34 @@ describe("registry", () => {
     expect(cp.entries.map((e) => e.family).sort()).toEqual(["anthropic", "chat", "responses"]);
     expect(cp.entries.find((e) => e.wire === "anthropic")!.base_url).toBe("https://api.githubcopilot.com"); // anthropicEndpoint() appends /v1/messages
     expect(new Set(cp.entries.filter((e) => e.wire !== "anthropic").map((e) => e.base_url)).size).toBe(1);
+  });
+
+  it("ships the two OpenAI routes as separate providers", () => {
+    // OpenAI API: static key on api.openai.com/v1 (Responses wire), curated to
+    // chat-family ids so embeddings/audio models are never exposed by accident
+    const oa = REGISTRY.find((r) => r.id === "openai")!;
+    expect(oa.authMode).toBeUndefined(); // API-key form (the default)
+    expect(oa.entries).toHaveLength(1);
+    expect(oa.entries[0]).toMatchObject({ name: "openai", wire: "responses", base_url: "https://api.openai.com/v1", family: "responses" });
+    const oaModels = oa.entries[0].defaults!.models as string[];
+    expect(oaModels).toContain("gpt-6.2-sol");
+    // verified against a live project key (2026-11-20): gpt-5.5 and o4-mini
+    // are not offered to every project; gpt-5-search-api is chat-only upstream
+    expect(oaModels).not.toContain("gpt-5.5");
+    expect(oaModels).not.toContain("o4-mini");
+    expect(oaModels).not.toContain("gpt-5-search-api");
+    expect(oaModels.some((id) => id.includes("embedding") || id.includes("whisper") || id.includes("tts"))).toBe(false);
+
+    // OpenAI Codex: ChatGPT subscription on the Codex backend, device sign-in
+    const ocx = REGISTRY.find((r) => r.id === "openai-codex")!;
+    expect(ocx.authMode).toBe("codex");
+    expect(ocx.prefix).toBe("ocx");
+    expect(ocx.entries).toHaveLength(1);
+    expect(ocx.entries[0]).toMatchObject({ name: "openai-codex", wire: "responses", base_url: "https://chatgpt.com/backend-api/codex", family: "responses" });
+    // Codex backend has no /models — the curated list is the availability source
+    expect((ocx.entries[0].defaults!.models as string[]).length).toBeGreaterThan(0);
+    // separate prefixes: subscription-first, API fallback in one route chain
+    expect(new Set([oa.prefix, ocx.prefix, oa.entries[0].name, ocx.entries[0].name]).size).toBe(4);
   });
 
   it("classifies CommandCode models per plan (live catalog ids)", () => {
@@ -554,5 +582,66 @@ describe("rowToForm (edit prefill)", () => {
     expect(providerBody(prow).session).toBe("opencode");
     expect(prow.models).toBe("big-pickle, glm-5.3");
     expect(prow.keys).toBe(""); // blank keys = server keeps existing on edit
+  });
+});
+
+describe("openai / openai-codex wiring", () => {
+  it("classifies each entry's catalog family as responses (both ride the Responses wire)", () => {
+    for (const id of ["openai", "openai-codex"]) {
+      const r = REGISTRY.find((x) => x.id === id)!;
+      for (const e of r.entries) expect(wireFamily(e.wire)).toBe("responses");
+    }
+  });
+
+  it("only the Codex preset asks for the device-code sign-in form", () => {
+    const codex = REGISTRY.filter((r) => r.authMode === "codex").map((r) => r.id);
+    expect(codex).toEqual(["openai-codex"]);
+    // every other provider keeps the API-key form (the default)
+    for (const r of REGISTRY.filter((x) => x.id !== "openai-codex")) expect(r.authMode).toBeUndefined();
+  });
+
+  it("registryFor resolves a dashboard-written Codex provider by preset", () => {
+    const r = registryFor({ preset: "openai-codex", name: "openai-codex" });
+    expect(r?.id).toBe("openai-codex");
+  });
+
+  it("entryFor picks the responses entry either way", () => {
+    const r = REGISTRY.find((x) => x.id === "openai-codex")!;
+    expect(entryFor(r, { preset: "openai-codex", name: "openai-codex", wire: "responses" })?.wire).toBe("responses");
+  });
+
+  it("keeps the two OpenAI prefixes distinct so a route chain cannot confuse them", () => {
+    const oa = REGISTRY.find((x) => x.id === "openai")!;
+    const ocx = REGISTRY.find((x) => x.id === "openai-codex")!;
+    expect(oa.prefix).not.toBe(ocx.prefix);
+    expect(oa.entries[0].name).not.toBe(ocx.entries[0].name);
+    expect(oa.entries[0].base_url).not.toBe(ocx.entries[0].base_url);
+  });
+
+  it("a Codex-shaped ProviderRow exposes accounts for the playground picker", () => {
+    const row: ProviderRow = {
+      ...baseRow, name: "openai-codex", preset: "openai-codex", auth_type: "oauth",
+      wire: "responses", base_url: "https://chatgpt.com/backend-api/codex",
+      models: ["gpt-5.6-luna"],
+      accounts: [{ name: "OCX me@example.com", kind: "codex", disabled: false, expires_at: 0, state: "ok" }],
+    };
+    const r = registryFor(row)!;
+    expect(r.id).toBe("openai-codex");
+    expect(groupFor(r, [row])).toHaveLength(1);
+    expect(connectedCount([row])).toBe(1); // oauth counts accounts, not keys
+  });
+
+  it("indexes account retests against enabled OAuth accounts", () => {
+    const row: ProviderRow = {
+      ...baseRow,
+      accounts: [
+        { name: "disabled", kind: "codex", disabled: true, expires_at: 0 },
+        { name: "first", kind: "codex", disabled: false, expires_at: 0 },
+        { name: "second", kind: "codex", disabled: false, expires_at: 0 },
+      ],
+    };
+    expect(accountProbeIndex(row, "first")).toBe(0);
+    expect(accountProbeIndex(row, "second")).toBe(1);
+    expect(accountProbeIndex(row, "disabled")).toBe(-1);
   });
 });

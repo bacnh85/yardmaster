@@ -239,6 +239,16 @@ func (s *Store) SaveOAuth(providerName, acct, access, refresh string, expiresAt 
 		providerName, acct, access, refresh, expiresAt)
 }
 
+// DeleteOAuth drops an account's persisted tokens — called when the account
+// is removed from config so a stale refresh token cannot outlive it.
+func (s *Store) DeleteOAuth(providerName, acct string) error {
+	if s == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM oauth_tokens WHERE provider=? AND acct=?`, providerName, acct)
+	return err
+}
+
 func b2i(b bool) int {
 	if b {
 		return 1

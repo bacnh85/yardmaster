@@ -284,3 +284,93 @@ func TestResponsesStreamRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip usage: %v", completed["usage"])
 	}
 }
+
+// Codex (ChatGPT subscription) request shaping: the encrypted-reasoning include
+// and reasoning{effort,summary} opt-ins only apply to the Codex backend; a plain
+// OpenAI /v1/responses upstream must never see them.
+func TestChatReqToResponsesCodex(t *testing.T) {
+	chat := mustJSON(t, `{"model":"gpt-5.6-luna","reasoning_effort":"max",
+		"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`)
+	plain := ChatReqToResponses(chat)
+	if plain["include"] != nil {
+		t.Fatalf("non-Codex translation must not add include: %v", plain["include"])
+	}
+	if plain["reasoning"] != nil {
+		t.Fatalf("non-Codex translation must not add reasoning: %v", plain["reasoning"])
+	}
+
+	out := ChatReqToResponsesOpts(chat, Options{Codex: true, SessionID: "sess-1"})
+	inc, _ := out["include"].([]any)
+	if len(inc) != 1 || inc[0] != "reasoning.encrypted_content" {
+		t.Fatalf("include = %v", out["include"])
+	}
+	r, _ := out["reasoning"].(map[string]any)
+	if r["effort"] != "max" || r["summary"] != "auto" {
+		t.Fatalf("reasoning = %v", out["reasoning"])
+	}
+	if out["prompt_cache_key"] != "sess-1" || out["store"] != false {
+		t.Fatalf("cache key / store: %v %v", out["prompt_cache_key"], out["store"])
+	}
+	if out["instructions"] != "sys" {
+		t.Fatalf("instructions = %v", out["instructions"])
+	}
+
+	// "none" is not a Responses effort — no reasoning block at all
+	none := ChatReqToResponsesOpts(mustJSON(t, `{"model":"m","reasoning_effort":"none","messages":[]}`),
+		Options{Codex: true})
+	if none["reasoning"] != nil {
+		t.Fatalf("effort none must not emit reasoning: %v", none["reasoning"])
+	}
+
+	// over-long session ids clamp to OpenAI's 64-char prompt_cache_key limit
+	long := ChatReqToResponsesOpts(chat, Options{Codex: true, SessionID: strings.Repeat("x", 100)})
+	if k, _ := long["prompt_cache_key"].(string); len(k) != 64 {
+		t.Fatalf("prompt_cache_key len = %d", len(k))
+	}
+}
+
+// ResponsesSSEToResponse folds a stream into the non-stream response object.
+// The Codex backend rejects stream:false, so a non-streaming client is served
+// this way — a stream without a terminal event must return nil (truncation)
+// rather than a half-empty 200.
+func TestResponsesSSEToResponse(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"po"}`,
+		``,
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"ng"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"id":"r1","status":"completed",` +
+			`"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"pong"}]}],` +
+			`"usage":{"input_tokens":3,"output_tokens":1}}}`,
+		``,
+	}, "\n")
+
+	out := ResponsesSSEToResponse([]byte(sse))
+	if out == nil {
+		t.Fatal("terminal response.completed not extracted")
+	}
+	if out["status"] != "completed" || out["id"] != "r1" {
+		t.Fatalf("response = %v", out)
+	}
+	chat := ResponsesRespToChat(out)
+	msg := asMap(asSlice(chat["choices"])[0])["message"].(map[string]any)
+	if msg["content"] != "pong" {
+		t.Fatalf("content = %v", msg["content"])
+	}
+
+	// no terminal event → nil, so the caller reports a truncated upstream
+	if ResponsesSSEToResponse([]byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"po\"}\n\n")) != nil {
+		t.Fatal("stream without a terminal event must be nil")
+	}
+
+	// terminal event with no output items: text recovered from the deltas
+	deltaOnly := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\"}}\n\n"
+	out = ResponsesSSEToResponse([]byte(deltaOnly))
+	if out == nil || len(asSlice(out["output"])) != 1 {
+		t.Fatalf("delta-only stream must synthesize output: %v", out)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -305,4 +306,94 @@ func TestOAuthRegisterDuringRefreshRace(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	close(stop)
 	wg.Wait()
+}
+
+// codex: OpenAI's token endpoint is form-encoded (Pi uses URLSearchParams), and
+// the rotated refresh token must persist through the store like qwen's.
+func TestOAuthCodexFormRefreshAndRotation(t *testing.T) {
+	var gotGrant url.Values
+	var contentType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		contentType = r.Header.Get("Content-Type")
+		r.ParseForm()
+		gotGrant = r.PostForm
+		json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "at-cx", "refresh_token": "rt-cx-rotated", "expires_in": 3600,
+		})
+	}))
+	defer srv.Close()
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := NewOAuthPool(st)
+	defer p.Close()
+	p.Register("openai-codex", &config.OAuthAcct{
+		Name: "main", Kind: "codex", RefreshTok: "rt-cx-seed",
+		TokenEndpoint: srv.URL, ClientID: "app_EMoamEEZ73f0CkXaXp7hrann",
+		ExpiresAt: time.Now().Add(-time.Hour).Unix(),
+	})
+	tok, err := p.Token(context.Background(), "openai-codex", "main")
+	if err != nil || tok != "at-cx" {
+		t.Fatalf("token: %q %v", tok, err)
+	}
+	if contentType != "application/x-www-form-urlencoded" {
+		t.Fatalf("codex refresh must be form-encoded, got %q", contentType)
+	}
+	if gotGrant.Get("grant_type") != "refresh_token" || gotGrant.Get("refresh_token") != "rt-cx-seed" ||
+		gotGrant.Get("client_id") != "app_EMoamEEZ73f0CkXaXp7hrann" {
+		t.Fatalf("form grant: %v", gotGrant)
+	}
+	if _, rt, _ := st.LoadOAuth("openai-codex", "main"); rt != "rt-cx-rotated" {
+		t.Fatalf("rotated refresh token not persisted: %q", rt)
+	}
+}
+
+// RegisterConfig prunes accounts removed from config: a deleted account must
+// not stay live (and dispatchable) until the next restart.
+func TestOAuthPoolPrunesRemovedAccounts(t *testing.T) {
+	p := NewOAuthPool(nil)
+	defer p.Close()
+	cfg := &config.Config{Providers: []*config.Provider{{
+		Name: "openai-codex", Auth: config.AuthConf{Type: "oauth", OAuth: []*config.OAuthAcct{
+			{Name: "a1", Kind: "codex", AccessTok: "at-1"},
+			{Name: "a2", Kind: "codex", AccessTok: "at-2"},
+		}},
+	}}}
+	p.RegisterConfig(cfg)
+	if n := len(p.States("openai-codex")); n != 2 {
+		t.Fatalf("registered %d accounts, want 2", n)
+	}
+	cfg.Providers[0].Auth.OAuth = cfg.Providers[0].Auth.OAuth[:1] // a2 removed
+	p.RegisterConfig(cfg)
+	st := p.States("openai-codex")
+	if len(st) != 1 || st["a1"].Name != "a1" {
+		t.Fatalf("removed account still live: %+v", st)
+	}
+	// a fully removed provider also prunes
+	cfg.Providers = nil
+	p.RegisterConfig(cfg)
+	if n := len(p.States("openai-codex")); n != 0 {
+		t.Fatalf("removed provider still live: %d accounts", n)
+	}
+}
+
+// DeleteOAuth drops the persisted token row for a removed account.
+func TestStoreDeleteOAuth(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	st.SaveOAuth("p", "a", "at", "rt", 123)
+	if _, rt, _ := st.LoadOAuth("p", "a"); rt != "rt" {
+		t.Fatalf("seed: %q", rt)
+	}
+	if err := st.DeleteOAuth("p", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if a, rt, _ := st.LoadOAuth("p", "a"); a != "" || rt != "" {
+		t.Fatalf("row survived delete: %q %q", a, rt)
+	}
 }

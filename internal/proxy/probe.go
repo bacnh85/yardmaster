@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -34,6 +35,11 @@ type ProbeResult struct {
 // (out-of-range/negative → first, matching the old always-Keys[0] behavior).
 // OpenAI chat wire is the hub: buildUpstream translates it to the provider's
 // wire. Non-empty messages replaces the single user message from prompt.
+//
+// OAuth-backed providers probe through the same request builder and pool as
+// normal dispatch: keyIndex selects the enabled account (same positional rule
+// as a static key). The credential is never inspected — setOAuthAuth picks the
+// account-kind headers.
 func (p *Proxy) Probe(ctx context.Context, name, model string, messages []ChatMessage, maxTokens, keyIndex int) (ProbeResult, error) {
 	var pv *config.Provider
 	for _, x := range p.Reg.Config().Providers {
@@ -45,11 +51,29 @@ func (p *Proxy) Probe(ctx context.Context, name, model string, messages []ChatMe
 	if pv == nil {
 		return ProbeResult{}, fmt.Errorf("no provider %q", name)
 	}
-	if pv.Auth.Type == "oauth" || len(pv.Auth.Keys) == 0 {
-		return ProbeResult{}, fmt.Errorf("provider %q has no static API key", name)
-	}
-	if keyIndex < 0 || keyIndex >= len(pv.Auth.Keys) {
-		keyIndex = 0
+	tgt := &provider.Target{Provider: pv, AuthType: "static"}
+	if pv.Auth.Type == "oauth" {
+		var accts []*config.OAuthAcct
+		for _, a := range pv.Auth.OAuth {
+			if !a.Disabled {
+				accts = append(accts, a)
+			}
+		}
+		if len(accts) == 0 {
+			return ProbeResult{}, fmt.Errorf("provider %q has no enabled oauth account", name)
+		}
+		if keyIndex < 0 || keyIndex >= len(accts) {
+			keyIndex = 0
+		}
+		tgt.AuthType, tgt.AcctName = "oauth", accts[keyIndex].Name
+	} else {
+		if len(pv.Auth.Keys) == 0 {
+			return ProbeResult{}, fmt.Errorf("provider %q has no static API key", name)
+		}
+		if keyIndex < 0 || keyIndex >= len(pv.Auth.Keys) {
+			keyIndex = 0
+		}
+		tgt.APIKey = pv.Auth.Keys[keyIndex]
 	}
 	if maxTokens <= 0 || maxTokens > 4096 {
 		maxTokens = 256
@@ -66,7 +90,6 @@ func (p *Proxy) Probe(ctx context.Context, name, model string, messages []ChatMe
 		"model": upModel, "stream": false, "max_tokens": maxTokens,
 		"messages": msgs,
 	}
-	tgt := &provider.Target{Provider: pv, APIKey: pv.Auth.Keys[keyIndex], AuthType: "static"}
 	httpReq, err := p.buildUpstream(ctx, tgt, WireOpenAI, upModel, req, nil, true, "")
 	if err != nil {
 		return ProbeResult{}, err
@@ -88,6 +111,15 @@ func (p *Proxy) Probe(ctx context.Context, name, model string, messages []ChatMe
 			snippet = snippet[:300]
 		}
 		return ProbeResult{}, fmt.Errorf("http %d: %s", resp.StatusCode, snippet)
+	}
+	// Codex streams unconditionally (stream:false is a 400 upstream): fold the
+	// SSE back into the response object probeParse expects.
+	if t := bytes.TrimSpace(body); acctKind(tgt) == "codex" && (bytes.HasPrefix(t, []byte("event:")) || bytes.HasPrefix(t, []byte("data:"))) {
+		obj := translate.ResponsesSSEToResponse(body)
+		if obj == nil {
+			return ProbeResult{}, fmt.Errorf("upstream stream ended without a terminal response event")
+		}
+		body, _ = json.Marshal(obj)
 	}
 	text, usage := probeParse(pv.Wire, body)
 	out := ProbeResult{

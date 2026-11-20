@@ -699,6 +699,14 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		s.handleZaiLoginStart(w, r)
 	case path == "zai/login/poll" && r.Method == "GET":
 		s.handleZaiLoginPoll(w, r)
+	case path == "openai/codex/login" && r.Method == "POST":
+		s.handleCodexLoginStart(w, r)
+	case path == "openai/codex/login/poll" && r.Method == "GET":
+		s.handleCodexLoginPoll(w, r)
+	case strings.HasPrefix(path, "providers/") && strings.Contains(path, "/accounts/") && r.Method == "PUT":
+		s.handleAccountMutate(w, r, strings.TrimPrefix(path, "providers/"), false)
+	case strings.HasPrefix(path, "providers/") && strings.Contains(path, "/accounts/") && r.Method == "DELETE":
+		s.handleAccountMutate(w, r, strings.TrimPrefix(path, "providers/"), true)
 	case path == "quota" && r.Method == "GET":
 		s.handleQuota(w, r)
 	case path == "live" && r.Method == "GET":
@@ -853,7 +861,19 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "classifier models are decision models — they don't answer chat probes", 400)
 				return
 			}
-			if len(pv.Auth.Keys) > 0 && req.KeyIndex >= len(pv.Auth.Keys) {
+			if n := len(pv.Auth.Keys); pv.Auth.Type == "oauth" {
+				// oauth providers index their ENABLED accounts (Probe's rule)
+				n = 0
+				for _, a := range pv.Auth.OAuth {
+					if !a.Disabled {
+						n++
+					}
+				}
+				if n > 0 && req.KeyIndex >= n {
+					http.Error(w, "account index out of range", 400)
+					return
+				}
+			} else if n > 0 && req.KeyIndex >= n {
 				http.Error(w, "key index out of range", 400)
 				return
 			}
@@ -1540,6 +1560,62 @@ func oauthAccountStates(p *config.Provider, pool *auth.OAuthPool) []map[string]a
 		})
 	}
 	return out
+}
+
+// handleAccountMutate toggles or removes one OAuth account on a provider.
+// Path shape: providers/<name>/accounts/<account>. PUT {"disabled":bool};
+// DELETE removes the account and its persisted token row so a deleted account
+// cannot stay live in the pool until the next restart.
+func (s *Server) handleAccountMutate(w http.ResponseWriter, r *http.Request, rest string, remove bool) {
+	i := strings.Index(rest, "/accounts/")
+	if i < 0 {
+		http.Error(w, "bad path", 400)
+		return
+	}
+	name, acct := rest[:i], rest[i+len("/accounts/"):]
+	if u, err := url.PathUnescape(acct); err == nil {
+		acct = u
+	}
+	var req struct {
+		Disabled *bool `json:"disabled"` // PUT only; nil = keep stored
+	}
+	if !remove && json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req) != nil {
+		http.Error(w, "bad json", 400)
+		return
+	}
+	if !s.mutate(w, func(c *config.Config) error {
+		for _, x := range c.Providers {
+			if x.Name != name {
+				continue
+			}
+			for i, a := range x.Auth.OAuth {
+				if a.Name != acct {
+					continue
+				}
+				if !remove {
+					if req.Disabled != nil {
+						a.Disabled = *req.Disabled
+					}
+					return nil
+				}
+				x.Auth.OAuth = append(x.Auth.OAuth[:i], x.Auth.OAuth[i+1:]...)
+				return nil
+			}
+			return fmt.Errorf("no account %q on provider %q", acct, name)
+		}
+		return fmt.Errorf("no provider named %q", name)
+	}) {
+		return
+	}
+	if remove && s.Store != nil {
+		// best-effort: the reload above already pruned the live pool entry, and
+		// a failed delete only leaves an unreferenced row behind
+		if err := s.Store.DeleteOAuth(name, acct); err != nil {
+			fmt.Printf("accounts: delete tokens %s/%s: %v\n", name, acct, err)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
 // serveLive pushes active requests + rolling counters as SSE.

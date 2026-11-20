@@ -212,6 +212,10 @@ providers:
   #   models: [claude-sonnet-5, claude-opus-5]
 
   # --- Codex/ChatGPT subscription (OAuth; import: yardmaster oauth import codex) ---
+  # The dashboard is the primary path: Providers → OpenAI Codex → "+ add" →
+  # "Sign in with ChatGPT" runs OpenAI's device-code flow server-side (no
+  # callback port, works on a remote host or in a container). This block is the
+  # manual/CLI fallback; the dashboard writes the same shape.
   # - name: codex-sub
   #   base_url: https://chatgpt.com/backend-api/codex
   #   wire: responses          # translated to openai/anthropic clients automatically
@@ -220,6 +224,17 @@ providers:
   #     oauth_accounts:
   #       - { name: codex-main, kind: codex, refresh_token: "...", account_id: "..." }
   #   models: [gpt-5.5]
+
+  # --- OpenAI platform API key (Responses wire; pay-as-you-go) ---
+  # Separate from the ChatGPT subscription above on purpose: different
+  # credential, different billing, different prefix, so one route chain can be
+  # subscription-first with an API-key fallback.
+  # - name: openai
+  #   prefix: oa               # agents call oa/gpt-6.2-sol
+  #   base_url: https://api.openai.com/v1
+  #   wire: responses
+  #   auth: { type: static, keys: ["sk-..."] }
+  #   models: [gpt-6.2-sol, gpt-6.1-terra, gpt-5.6-sol]
 
   # --- Qwen Code subscription (OAuth; import: yardmaster oauth import qwen --refresh-token ...) ---
   # Qwen Code CLI login (qwen) leaves the refresh token in ~/.qwen/oauth_creds.json.
@@ -334,3 +349,8 @@ keys:
 # optional per-model cost overrides ($/Mtok); built-in defaults cover common models
 costs:
   deepseek-flash: { input: 0.30, output: 1.20, cache_read: 0.006 }
+
+# --- OpenAI: subscription-first, API-key fallback ---
+# routes:
+#   - match: "gpt-*"
+#     chain: [codex-sub, openai]   # ChatGPT plan first, then pay-as-you-go

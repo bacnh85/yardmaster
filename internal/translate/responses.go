@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -17,6 +18,15 @@ import (
 // ChatReqToResponses converts an OpenAI chat-completions request body to a
 // Responses-API request body.
 func ChatReqToResponses(req map[string]any) map[string]any {
+	return ChatReqToResponsesOpts(req, Options{})
+}
+
+// ChatReqToResponsesOpts is ChatReqToResponses with provider options. The
+// Codex ChatGPT backend requires the encrypted-reasoning include and mirrors
+// chat reasoning_effort into reasoning{effort,summary}; a plain OpenAI
+// /v1/responses upstream must not receive either (a translated chat request
+// carrying Codex-only fields would 400).
+func ChatReqToResponsesOpts(req map[string]any, opts Options) map[string]any {
 	out := map[string]any{
 		"model": req["model"],
 		"store": false, // never persist to the provider's side
@@ -24,6 +34,21 @@ func ChatReqToResponses(req map[string]any) map[string]any {
 	for _, k := range []string{"temperature", "top_p", "stream", "parallel_tool_calls", "user"} {
 		if v, ok := req[k]; ok {
 			out[k] = v
+		}
+	}
+	if opts.Codex {
+		// encrypted reasoning items must come back so the next turn can replay
+		// them (reasoning continuity without server-side state)
+		out["include"] = []any{"reasoning.encrypted_content"}
+		// the Codex backend rejects non-streaming requests outright
+		// (`{"detail":"Stream must be set to true"}`), so the upstream stream is
+		// always on; a non-streaming client is served by aggregating it.
+		out["stream"] = true
+		if e := reasoningEffort(req["reasoning_effort"]); e != "" {
+			out["reasoning"] = map[string]any{"effort": e, "summary": "auto"}
+		}
+		if opts.SessionID != "" {
+			out["prompt_cache_key"] = clampCacheKey(opts.SessionID)
 		}
 	}
 	if mt := asFloat(req["max_tokens"]); mt > 0 {
@@ -78,6 +103,27 @@ func ChatReqToResponses(req map[string]any) map[string]any {
 	return out
 }
 
+// clampCacheKey caps an upstream prompt-cache key at 64 chars (OpenAI's
+// limit; longer keys are silently rejected).
+func clampCacheKey(k string) string {
+	if len(k) <= 64 {
+		return k
+	}
+	return k[:64]
+}
+
+// reasoningEffort normalizes a chat reasoning_effort into the Responses
+// vocabulary. "none" is not a Responses effort upstream accepts.
+func reasoningEffort(v any) string {
+	switch strings.ToLower(asString(v)) {
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return strings.ToLower(asString(v))
+	case "none", "":
+		return ""
+	}
+	return ""
+}
+
 func toolsToResponses(v any) []any {
 	var out []any
 	for _, t := range asSlice(v) {
@@ -114,6 +160,56 @@ func toolChoiceToResponses(tc any) any {
 }
 
 // ---- non-stream response: responses -> chat ----
+
+// ResponsesSSEToResponse folds a Responses SSE stream into the single
+// `response` object a non-streaming client expects. The Codex backend rejects
+// `stream:false` outright, so a non-streaming request is served upstream as a
+// stream and aggregated here. Terminal event wins; a stream with no terminal
+// (EOF mid-flight) returns nil so the caller can surface a truncated upstream
+// instead of a half-empty 200.
+func ResponsesSSEToResponse(sse []byte) map[string]any {
+	var out map[string]any
+	// accumulate deltas for the (rare) case where the terminal event omits
+	// output — the text is then only recoverable from the deltas
+	var text strings.Builder
+	event := "" // SSE `event:` line; upstreams omit data.type inconsistently
+	for _, line := range strings.Split(string(sse), "\n") {
+		line = strings.TrimSpace(line)
+		if name, ok := strings.CutPrefix(line, "event:"); ok {
+			event = strings.TrimSpace(name)
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		var ev map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &ev) != nil {
+			continue
+		}
+		name := asString(ev["type"])
+		if name == "" {
+			name = event
+		}
+		switch name {
+		case "response.output_text.delta":
+			text.WriteString(asString(ev["delta"]))
+		case "response.completed", "response.incomplete", "response.failed":
+			if resp := asMap(ev["response"]); resp != nil {
+				out = resp
+			}
+		}
+	}
+	if out == nil {
+		return nil
+	}
+	if len(asSlice(out["output"])) == 0 && text.Len() > 0 {
+		out["output"] = []any{map[string]any{
+			"type": "message", "role": "assistant",
+			"content": []any{map[string]any{"type": "output_text", "text": text.String()}},
+		}}
+	}
+	return out
+}
 
 // ResponsesRespToChat converts a full Responses-API response to an OpenAI
 // chat-completion body.

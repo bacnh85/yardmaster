@@ -15,6 +15,13 @@ import (
 type Options struct {
 	InjectCacheControl bool // add ephemeral markers when targeting anthropic wire
 	AdaptiveThinking   bool // zai-style: thinking adaptive + output_config.effort
+	// Codex marks a ChatGPT-subscription (Codex) Responses upstream: the body
+	// gets Codex's reasoning opt-in (encrypted reasoning items + summary), so
+	// multi-turn reasoning continuity survives the stateless router.
+	Codex bool
+	// SessionID is the stable per-conversation id the upstream prompt cache
+	// keys on (Codex prompt_cache_key).
+	SessionID string
 }
 
 // ---- helpers ----

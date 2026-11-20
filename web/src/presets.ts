@@ -18,6 +18,11 @@ export interface RegistryProvider {
   prefix: string;    // routing prefix; models exposed to agents as "prefix/model"
   plans?: boolean;   // catalog supports plan-tier filtering (cmdPlan / olPlan)
   planOf?: (id: string) => CmdPlan; // plan classifier; defaults to cmdPlan when plans is set
+  // authMode tells the detail page which connection form to render: an API-key
+  // form (default) or the Codex device-code sign-in. Credentials for the two
+  // OpenAI routes are distinct on purpose — a ChatGPT subscription bearer must
+  // never be pasted into a platform API-key field (and vice versa).
+  authMode?: "key" | "codex";
   entries: RegistryEntry[];
 }
 
@@ -131,6 +136,46 @@ export const REGISTRY: RegistryProvider[] = [
       { name: "copilot", wire: "openai", base_url: "https://api.githubcopilot.com", family: "chat", familyLabel: "GPT · open models · chat completions" },
       { name: "copilot-claude", wire: "anthropic", base_url: "https://api.githubcopilot.com", family: "anthropic", familyLabel: "Claude (anthropic shim)" },
       { name: "copilot-gpt", wire: "responses", base_url: "https://api.githubcopilot.com", family: "responses", familyLabel: "GPT (Responses wire)" },
+    ],
+  },
+  {
+    id: "openai", title: "OpenAI API (OA)", code: "OA", prefix: "oa",
+    desc: "OpenAI platform API key on the Responses wire — pay-as-you-go gpt-5.x / o-series, per-token billing and cached-input pricing",
+    entries: [
+      {
+        name: "openai", wire: "responses", base_url: "https://api.openai.com/v1", family: "responses", familyLabel: "GPT · o-series (Responses wire)",
+        // Curated to chat/Responses family only: the endpoint also serves
+        // embeddings/audio/image models this wire cannot answer.
+        // Each id verified against a live project key (2026-11-20): gpt-5.5 and
+        // o4-mini are NOT offered to every project ("does not have access to
+        // model"), so they are gone; gpt-5-search-api is chat-only upstream and
+        // 404s on the Responses wire, so it is excluded too. Live discovery
+        // still surfaces the rest of the account's catalog above.
+        defaults: {
+          models: [
+            "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+            "gpt-6.2-sol", "gpt-6.2-astra",
+            "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-pro",
+            "gpt-5.3-codex", "gpt-5.2", "gpt-5.1", "gpt-5", "gpt-5-mini", "gpt-5-nano",
+            "gpt-5.2-pro", "gpt-5-pro", "o3",
+          ],
+        },
+      },
+    ],
+  },
+  {
+    id: "openai-codex", title: "OpenAI Codex (OCX)", code: "OCX", prefix: "ocx", authMode: "codex",
+    desc: "ChatGPT Plus/Pro subscription — sign in with a device code on the dashboard; Codex Responses backend, curated GPT catalog, no per-token billing",
+    entries: [
+      {
+        name: "openai-codex", wire: "responses", base_url: "https://chatgpt.com/backend-api/codex", family: "responses", familyLabel: "GPT (ChatGPT subscription)",
+        // Live discovery (GET /codex/models with the account's bearer) supplies
+        // the real list; this is the offline/expired-token fallback.
+        // Keep in sync with CodexModels in internal/server/openai_codex_login.go.
+        defaults: {
+          models: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"],
+        },
+      },
     ],
   },
 ];

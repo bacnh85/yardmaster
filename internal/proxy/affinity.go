@@ -117,17 +117,23 @@ func (s *AffinityStore) Len() int {
 // sessionID extracts the caller's session identity for affinity: first
 // non-empty of the configured header, the opencode client session header,
 // the anthropic metadata.user_id body field (Claude Code), and the openai
-// user body field. wire is the inbound wire (only the anthropic body carries
-// metadata); req may be nil for unparseable bodies. Ids are capped at
-// affinitySessionMax bytes.
+// user body field, then a Responses client's prompt_cache_key. wire is the
+// inbound wire (only the anthropic body carries metadata); req may be nil for
+// unparseable bodies. A nil affinity config still resolves the HEADER + body
+// session id: upstream prompt-cache continuity (Codex) needs it even when pin
+// routing is off. Ids are capped at affinitySessionMax bytes.
 func sessionID(a *config.Affinity, wire string, r *http.Request, req map[string]any) string {
-	if a == nil {
-		return ""
+	header := config.DefaultAffinityHeader
+	if a != nil {
+		header = a.EffectiveHeader()
 	}
-	for _, h := range []string{a.EffectiveHeader(), "x-opencode-session"} {
+	for _, h := range []string{header, "x-opencode-session"} {
 		if v := trimSession(r.Header.Get(h)); v != "" {
 			return v
 		}
+	}
+	if req == nil {
+		return ""
 	}
 	if wire == WireAnthropic {
 		if md, ok := req["metadata"].(map[string]any); ok {
@@ -139,6 +145,13 @@ func sessionID(a *config.Affinity, wire string, r *http.Request, req map[string]
 		}
 	}
 	if id, _ := req["user"].(string); id != "" {
+		if v := trimSession(id); v != "" {
+			return v
+		}
+	}
+	// Responses prompt-cache key: the client's own conversation id, used for
+	// upstream cache continuity even when no affinity header is set
+	if id, _ := req["prompt_cache_key"].(string); id != "" {
 		if v := trimSession(id); v != "" {
 			return v
 		}

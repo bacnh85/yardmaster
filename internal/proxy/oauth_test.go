@@ -62,10 +62,18 @@ func newOAuthHarness(t *testing.T, kind, wire string) *oauthHarness {
 
 	// token endpoint: issues a fresh access token
 	tokSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		json.NewDecoder(r.Body).Decode(&body)
-		if body["grant_type"] != "refresh_token" {
-			t.Errorf("bad grant: %v", body)
+		// codex refreshes form-encoded (OpenAI's endpoint); other kinds use JSON
+		var grant string
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+			r.ParseForm()
+			grant = r.PostForm.Get("grant_type")
+		} else {
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			grant, _ = body["grant_type"].(string)
+		}
+		if grant != "refresh_token" {
+			t.Errorf("bad grant: %q", grant)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"access_token": "at-test", "refresh_token": "rt-new", "expires_in": 3600})
 	}))

@@ -36,7 +36,8 @@ type oauthAcct struct {
 	endpoint, clientID string
 	accountID          string // codex chatgpt-account-id
 	// formAuth: POST the refresh grant form-encoded instead of JSON. qwen's
-	// endpoint is a plain RFC 6749 server; claude/codex expect JSON bodies.
+	// endpoint is a plain RFC 6749 server and Codex uses OpenAI's form-encoded
+	// OAuth endpoint; claude-code expects JSON bodies.
 	formAuth bool
 	// noRefresh: refresh_token is a long-lived API credential, never a refresh
 	// grant (copilot). Suppresses the background refresher entirely — a token
@@ -77,11 +78,22 @@ func (p *OAuthPool) RegisterConfig(cfg *config.Config) {
 	if p == nil {
 		return
 	}
+	// prune accounts removed from config: a deleted account must not stay live
+	// (and dispatchable) until the next restart.
+	live := map[string]bool{}
 	for _, prov := range cfg.Providers {
 		for _, a := range prov.Auth.OAuth {
+			live[prov.Name+"/"+a.Name] = true
 			p.Register(prov.Name, a)
 		}
 	}
+	p.mu.Lock()
+	for key := range p.accts {
+		if !live[key] {
+			delete(p.accts, key)
+		}
+	}
+	p.mu.Unlock()
 }
 
 // Register adds/updates an account from config. Existing live state for the
@@ -96,7 +108,7 @@ func (p *OAuthPool) Register(providerName string, a *config.OAuthAcct) {
 	if ex, ok := p.accts[key]; ok {
 		ex.endpoint, ex.clientID = a.TokenEndpoint, a.ClientID
 		ex.accountID = a.AccountID
-		ex.formAuth = a.Kind == "qwen"
+		ex.formAuth = a.Kind == "qwen" || a.Kind == "codex"
 		ex.noRefresh = a.Kind == "copilot"
 		if a.RefreshTok != "" && a.RefreshTok != ex.refresh {
 			ex.refresh = a.RefreshTok
@@ -108,7 +120,7 @@ func (p *OAuthPool) Register(providerName string, a *config.OAuthAcct) {
 		provider: providerName, name: a.Name,
 		endpoint: a.TokenEndpoint, clientID: a.ClientID, accountID: a.AccountID,
 		refresh:   a.RefreshTok,
-		formAuth:  a.Kind == "qwen",    // RFC 6749 form-encoded refresh grant
+		formAuth:  a.Kind == "qwen" || a.Kind == "codex", // RFC 6749 form-encoded refresh grant
 		noRefresh: a.Kind == "copilot", // long-lived GitHub token: no refresh grant
 	}
 	// stored tokens win over the (possibly stale) config seed — they carry the

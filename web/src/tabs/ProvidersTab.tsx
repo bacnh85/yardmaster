@@ -229,6 +229,10 @@ export const withCurated = (catalog: CatalogModel[], group: ProviderRow[]): Cata
 export const isCuratedModel = (group: ProviderRow[], id: string): boolean =>
   group.some((p) => p.models.includes(id));
 
+/** Playground indexes OAuth credentials against enabled accounts only. */
+export const accountProbeIndex = (p: ProviderRow, accountName: string): number =>
+  p.accounts.filter((a) => !a.disabled).findIndex((a) => a.name === accountName);
+
 /** Playground targets for a model: every provider in the group whose models
  *  list contains it (or is a wildcard). preferred names the family provider
  *  resolved by the ▶ handler — used alone when the model isn't exposed yet
@@ -240,6 +244,7 @@ export const pgTargetsFor = (group: ProviderRow[], id: string, preferred?: strin
     provider: p.name,
     models: p.models,
     connections: p.connections,
+    accounts: p.auth_type === "oauth" ? p.accounts : undefined,
   }));
 };
 
@@ -284,7 +289,7 @@ function ProviderList({ provs, error, loading, reload, onOpenDetail, cooling }: 
   const custom = provs.filter((p) => !REGISTRY.some((r) => r.id === p.preset));
   return (
     <>
-      <PageHead title="API Key Providers" desc="Add a key once and the router routes, retries, and rate-limits on your behalf.">
+      <PageHead title="Providers" desc="Add a key or sign in once — the router routes, retries, and rate-limits on your behalf.">
       </PageHead>
       {error && <ErrorBanner msg={error} onRetry={reload} />}
 
@@ -482,7 +487,7 @@ function CustomProviders({ provs, reload, cooling }: { provs: ProviderRow[]; rel
               {p.disabled && <span className="badge warn">disabled</span>}
             </h3>
             <div className="row">
-              <button className="btn sm" onClick={() => openPlayground(p)} disabled={p.auth_type === "oauth" || p.models.length === 0}>playground</button>
+              <button className="btn sm" onClick={() => openPlayground(p)} disabled={p.models.length === 0}>playground</button>
               <button className="btn sm" onClick={() => { setEditName(p.name); setForm(rowToForm(p)); setErr(""); }}>edit</button>
               <button className="btn sm danger" onClick={() => setRemoving(p)}>remove</button>
             </div>
@@ -512,7 +517,7 @@ function CustomProviders({ provs, reload, cooling }: { provs: ProviderRow[]; rel
           {pg.model ? (
             <Playground
               key={`${pg.provider}:${pg.model}`}
-              targets={[{ provider: pg.provider, models: provs.find((p) => p.name === pg.provider)?.models ?? [], connections: provs.find((p) => p.name === pg.provider)?.connections ?? [] }]}
+              targets={[{ provider: pg.provider, models: provs.find((p) => p.name === pg.provider)?.models ?? [], connections: provs.find((p) => p.name === pg.provider)?.connections ?? [], accounts: provs.find((p) => p.name === pg.provider)?.auth_type === "oauth" ? provs.find((p) => p.name === pg.provider)?.accounts : undefined }]}
               model={pg.model}
               onModel={(m) => setPg((s) => s && { ...s, model: m })}
             />
@@ -541,6 +546,61 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
   const [addBusy, setAddBusy] = useState(false);
   const [zaiLogin, setZaiLogin] = useState<null | { busy: boolean; err: string; flowId: string }>(null);
   const zaiPoll = useRef(0);
+  // OpenAI Codex device login: the server owns the flow, the browser only shows
+  // the verification URL/code and polls for a terminal state. One state object
+  // per attempt; seq invalidates in-flight polls on restart/unmount.
+  const [codex, setCodex] = useState<null | {
+    busy: boolean; err: string; flowId: string;
+    verificationUri: string; userCode: string;
+    status: "pending" | "denied" | "expired" | "failed";
+  }>(null);
+  const codexPoll = useRef(0);
+  useEffect(() => () => { codexPoll.current++; }, []); // unmount: kill in-flight polls
+  const codexLoginStart = async () => {
+    const accountLabel = labelWithCode(r.code, label.trim()) || `${r.code} account`;
+    const seq = ++codexPoll.current;
+    setCodex({ busy: true, err: "", flowId: "", verificationUri: "", userCode: "", status: "pending" });
+    try {
+      const res = (await post("openai/codex/login", { label: accountLabel })) as {
+        flow_id: string; verification_uri: string; user_code: string; interval?: number;
+      };
+      if (seq !== codexPoll.current) return;
+      setCodex({ busy: false, err: "", flowId: res.flow_id, verificationUri: res.verification_uri, userCode: res.user_code, status: "pending" });
+      let delay = Math.max(2, res.interval ?? 5) * 1000;
+      const poll = async () => {
+        if (seq !== codexPoll.current) return;
+        try {
+          const p = (await get(`openai/codex/login/poll?flow_id=${encodeURIComponent(res.flow_id)}`)) as {
+            status: string; interval?: number; error?: string; account?: { name: string };
+          };
+          if (seq !== codexPoll.current) return;
+          if (p.status === "ready") {
+            setCodex(null);
+            toast(`ChatGPT account "${p.account?.name ?? accountLabel}" connected`);
+            setLabel("");
+            reload();
+            return;
+          }
+          if (p.status === "slow_down") {
+            delay = Math.max(delay, (p.interval ?? 10) * 1000);
+          } else if (p.status !== "pending") {
+            // denied | expired | failed — terminal, no further polling
+            setCodex((c) => c && { ...c, busy: false, status: p.status as "denied" | "expired" | "failed", err: p.error ?? "sign-in failed" });
+            return;
+          }
+          setTimeout(poll, delay);
+        } catch {
+          if (seq === codexPoll.current) {
+            setCodex((c) => c && { ...c, busy: false, status: "failed", err: "sign-in flow lost connection — retry" });
+          }
+        }
+      };
+      setTimeout(poll, delay);
+    } catch (e) {
+      if (seq !== codexPoll.current) return;
+      setCodex({ busy: false, err: String(e instanceof Error ? e.message : e), flowId: "", verificationUri: "", userCode: "", status: "failed" });
+    }
+  };
   // Z.ai start-plan OAuth CLI login: init → open authorize URL → poll until
   // ready → put the plan JWT straight into the key field (the provider's
   // credential IS the JWT). One row inside the add-connection form.
@@ -692,6 +752,32 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
     reload();
   };
 
+  /** OAuth account actions (Codex): enable/disable + remove. Same shape as the
+   *  key actions above, fanned out across the preset's oauth entries. */
+  const [accountBusy, setAccountBusy] = useState("");
+  const setAccountDisabled = async (acctName: string, off: boolean) => {
+    setAccountBusy(acctName);
+    let lastErr = "";
+    for (const p of group.filter((x) => x.auth_type === "oauth" && x.accounts.some((a) => a.name === acctName))) {
+      try { await put(`providers/${encodeURIComponent(p.name)}/accounts/${encodeURIComponent(acctName)}`, { disabled: off }); }
+      catch (e2) { lastErr = String(e2 instanceof Error ? e2.message : e2); }
+    }
+    setAccountBusy("");
+    if (lastErr) toast(lastErr, "err");
+    else toast(`account "${acctName}" ${off ? "disabled — dispatch skips it" : "enabled"}`);
+    reload();
+  };
+  const [removingAcct, setRemovingAcct] = useState<{ p: ProviderRow; name: string } | null>(null);
+  const removeAccount = async (p: ProviderRow, acctName: string) => {
+    setAccountBusy(acctName);
+    try {
+      await del(`providers/${encodeURIComponent(p.name)}/accounts/${encodeURIComponent(acctName)}`);
+      toast(`account "${acctName}" removed — sign in again to reconnect it`);
+    } catch (e2) { toast(String(e2 instanceof Error ? e2.message : e2), "err"); }
+    setAccountBusy("");
+    reload();
+  };
+
   /** Enable/disable one connection across its wire entries: the key stays
    *  stored (usage, labels intact) but dispatch skips it. Same fan-out as
    *  remove/edit. */
@@ -772,11 +858,11 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
   };
 
   /** Retest: one-shot ping on this provider's first model. */
-  const retest = async (p: ProviderRow) => {
+  const retest = async (p: ProviderRow, keyIndex = 0) => {
     if (p.models.length === 0) { toast("no models configured for a test", "err"); return; }
     toast(`testing ${p.name} / ${p.models[0]}…`);
     try {
-      const res = (await post("playground", { provider: p.name, model: p.models[0], prompt: "Reply with the single word: pong", max_tokens: 16 })) as ProbeResult;
+      const res = (await post("playground", { provider: p.name, model: p.models[0], prompt: "Reply with the single word: pong", max_tokens: 16, key_index: keyIndex })) as ProbeResult;
       toast(`${p.name}: ${res.text.slice(0, 40) || "(empty)"} · ${res.tok_out} out · ${res.dur_ms}ms`);
     } catch (e2) {
       toast(String(e2 instanceof Error ? e2.message : e2).slice(0, 140), "err");
@@ -970,7 +1056,9 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
       </PageHead>
       {error && <ErrorBanner msg={error} onRetry={reload} />}
       <div className="faint" style={{ marginBottom: 12 }}>
-        {connRows(group).length} connection{connRows(group).length === 1 ? "" : "s"}
+        {/* oauth providers count accounts, static ones count key rows */}
+        {group.some((p) => p.auth_type === "oauth") ? conns : connRows(group).length}{" "}
+        {conns === 1 ? "connection" : "connections"}
         {r.prefix && <> · visible models are served as <span className="mono">{r.prefix}/&lt;model&gt;</span></>}
       </div>
 
@@ -979,7 +1067,54 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
           <h3>Connections</h3>
           <button className="btn primary sm" onClick={() => { setSubPlan(normPlan(r.id, group.find((p) => p.subscription)?.subscription || "")); setAdding((a) => !a); }}>{adding ? "close" : "+ add"}</button>
         </div>
-        {adding && (
+        {adding && r.authMode === "codex" && (
+          <div className="form-grid" style={{ margin: "12px 0" }} role="group" aria-label="sign in with ChatGPT">
+            <div className="field full">
+              <label htmlFor="codex-label">Account label</label>
+              <input id="codex-label" value={label} onChange={(e) => setLabel(e.target.value)}
+                disabled={!!codex && codex.status === "pending"}
+                placeholder="you@example.com" aria-describedby="codex-label-hint" />
+              <div className="field-hint" id="codex-label-hint">
+                stored as "{labelWithCode(r.code, label.trim()) || `${r.code} your-label`}" · one row per ChatGPT account
+              </div>
+            </div>
+            <div className="field full">
+              <div className="row">
+                <button type="button" className="btn primary" onClick={codexLoginStart}
+                  disabled={codex?.busy || (!!codex && codex.status === "pending")}>
+                  {codex?.busy ? "starting…" : codex?.status === "pending" ? "waiting for sign-in…" : "Sign in with ChatGPT"}
+                </button>
+                {codex && codex.status === "pending" && (
+                  <button type="button" className="btn" onClick={() => { codexPoll.current++; setCodex(null); }}>cancel</button>
+                )}
+                {codex && codex.status !== "pending" && (
+                  <button type="button" className="btn" onClick={codexLoginStart} disabled={codex.busy}>retry</button>
+                )}
+              </div>
+              {codex?.verificationUri && codex.status === "pending" && (
+                <div style={{ marginTop: 8 }}>
+                  <div className="field-hint">
+                    Open{" "}
+                    <a href={codex.verificationUri} target="_blank" rel="noopener noreferrer" className="mono">{codex.verificationUri}</a>{" "}
+                    and enter this code:
+                  </div>
+                  <div className="mono" style={{ fontSize: 20, letterSpacing: "0.12em", marginTop: 4 }} aria-live="polite">
+                    {codex.userCode}
+                  </div>
+                  <div className="faint" style={{ marginTop: 4 }}>waiting for authorization… this page finishes the sign-in for you.</div>
+                </div>
+              )}
+              {codex?.err && (
+                <div className={codex.status === "pending" ? "field-hint" : "form-error"} style={codex.status === "pending" ? { color: "var(--danger)" } : undefined} role="status">
+                  {codex.status === "denied" ? "Sign-in denied — no account was added. " : ""}
+                  {codex.status === "expired" ? "Code expired — start again. " : ""}
+                  {codex.err}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+        {adding && r.authMode !== "codex" && (
           <form className="form-grid" onSubmit={addConnection} aria-label="add connection" style={{ margin: "12px 0" }}>
             <div className="field">
               <label htmlFor="conn-label">Label</label>
@@ -1019,8 +1154,29 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
         )}
         {loading && <div className="faint" style={{ padding: 8 }}>loading…</div>}
         {!loading && conns === 0 && !adding && (
-          <Empty>not configured — add an API key connection above</Empty>
+          <Empty>{r.authMode === "codex"
+            ? "not configured — sign in with ChatGPT above"
+            : "not configured — add an API key connection above"}</Empty>
         )}
+        {/* OAuth account rows: Codex connections are accounts, not keys — same
+            row affordances (state badge, enable/disable, retest, remove). */}
+        {group.flatMap((p) => p.accounts.map((a) => ({ p, a }))).map(({ p, a }) => (
+          <div key={`${p.name}:${a.name}`} className="provider-meta" style={{ borderTop: "1px solid var(--line)", padding: "8px 0" }}>
+            <span title={`oauth account ${a.name}`}>{a.name}</span>
+            <span className={stateBadge(a.state ?? "seed")} title={a.last_error || undefined}>{a.state ?? "seed"}</span>
+            {p.disabled && <span className="badge warn">provider disabled</span>}
+            <span className="spacer" />
+            <button className="btn sm" disabled={accountBusy === a.name}
+              onClick={() => setAccountDisabled(a.name, !a.disabled)}>
+              {a.disabled ? "enable" : "disable"}
+            </button>
+            <button className="btn sm" aria-label={`retest account ${a.name}`}
+              onClick={() => retest(p, accountProbeIndex(p, a.name))}
+              disabled={a.disabled || accountBusy === a.name || p.models.length === 0}>retest</button>
+            <button className="icon-btn" aria-label={`remove account ${a.name}`} title="remove account"
+              onClick={() => setRemovingAcct({ p, name: a.name })}><IconX size={14} /></button>
+          </div>
+        ))}
         {connRows(group).map((row) => {
           const target = row.targets.map((t) => t.p).find((p) => p.models.length > 0) ?? row.targets[0].p;
           const rowKey = row.targets.map((t) => `${t.p.name}:${t.idx}`).join("|"); // unique even with duplicate suffixes
@@ -1260,6 +1416,12 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
         <Confirm title={`Remove connection "${removing.label || removing.suffix}"?`} danger action="Remove"
           body={<>Requests stop rotating onto this key on {removing.targets.length === 1 ? "1 wire entry" : `${removing.targets.length} wire entries`}.</>}
           onDone={(ok) => { const r = removing; setRemoving(null); if (ok) removeConnection(r); }} />
+      )}
+
+      {removingAcct && (
+        <Confirm title={`Remove account "${removingAcct.name}"?`} danger action="Remove account"
+          body={<>Its stored ChatGPT tokens are deleted too. Sign in again with the same label to reconnect it.</>}
+          onDone={(ok) => { const a = removingAcct; setRemovingAcct(null); if (ok) removeAccount(a.p, a.name); }} />
       )}
 
       {editing && (

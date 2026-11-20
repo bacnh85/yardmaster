@@ -144,6 +144,7 @@ export function ModelsTab() {
             provider: p.name,
             models: pr?.models ?? [],
             connections: pr?.connections ?? [],
+            accounts: pr?.auth_type === "oauth" ? pr?.accounts : undefined,
           };
         })
         .filter((t) => t.models.length > 0)

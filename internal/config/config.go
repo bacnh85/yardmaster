@@ -314,8 +314,40 @@ var DefaultCosts = map[string]*Cost{
 	"claude-sonnet-5":  {Input: 3.00, Output: 15.00, CacheRead: 0.30, CacheWrite: 3.75},
 	"claude-opus-5":    {Input: 15.00, Output: 75.00, CacheRead: 1.50, CacheWrite: 18.75},
 	"claude-haiku-4.5": {Input: 1.00, Output: 5.00, CacheRead: 0.10},
-	"gpt-5.5":          {Input: 1.25, Output: 10.00, CacheRead: 0.12},
-	"kimi-k3":          {Input: 0.60, Output: 2.50, CacheRead: 0.06},
+	// OpenAI platform (pay-as-you-go) list prices, fetched from models.dev's
+	// "openai" entry 2026-11-20. Without these every gpt-* model priced as $0
+	// and the dashboard reported no spend. Subscription providers (Codex,
+	// Claude Code) are still forced to 0 by costFor — catalog prices are
+	// reference metadata only there.
+	"gpt-6.2-sol":   {Input: 2.00, Output: 10.00, CacheRead: 0.10, CacheWrite: 2.50},
+	"gpt-6.2-astra": {Input: 8.00, Output: 40.00, CacheRead: 0.40, CacheWrite: 10.00},
+	"gpt-6.1-sol":   {Input: 2.00, Output: 10.00, CacheRead: 0.10, CacheWrite: 2.50},
+	"gpt-6.1-terra": {Input: 1.00, Output: 5.00, CacheRead: 0.05, CacheWrite: 1.25},
+	"gpt-6-sol":     {Input: 2.00, Output: 10.00, CacheRead: 0.20, CacheWrite: 2.50},
+	"gpt-6-astra":   {Input: 10.00, Output: 50.00, CacheRead: 1.00, CacheWrite: 12.50},
+	"gpt-6-luna":    {Input: 0.10, Output: 0.50, CacheRead: 0.01, CacheWrite: 0.125},
+	"gpt-5.6-sol":   {Input: 4.00, Output: 20.00, CacheRead: 0.40, CacheWrite: 5.00},
+	"gpt-5.6-terra": {Input: 2.00, Output: 12.00, CacheRead: 0.20, CacheWrite: 2.50},
+	"gpt-5.6-luna":  {Input: 0.20, Output: 1.20, CacheRead: 0.02, CacheWrite: 0.25},
+	"gpt-5.5":       {Input: 5.00, Output: 30.00, CacheRead: 0.50},
+	"gpt-5.4-pro":   {Input: 30.00, Output: 180.00},
+	"gpt-5.4":       {Input: 2.50, Output: 15.00, CacheRead: 0.25},
+	"gpt-5.4-mini":  {Input: 0.75, Output: 4.50, CacheRead: 0.075},
+	"gpt-5.4-nano":  {Input: 0.20, Output: 1.25, CacheRead: 0.02},
+	"gpt-5.3-codex": {Input: 1.75, Output: 14.00, CacheRead: 0.175},
+	"gpt-5.2-pro":   {Input: 21.00, Output: 168.00},
+	"gpt-5.2":       {Input: 1.75, Output: 14.00, CacheRead: 0.175},
+	"gpt-5.1":       {Input: 1.25, Output: 10.00, CacheRead: 0.125},
+	"gpt-5-pro":     {Input: 15.00, Output: 120.00},
+	"gpt-5-mini":    {Input: 0.25, Output: 2.00, CacheRead: 0.025},
+	"gpt-5-nano":    {Input: 0.05, Output: 0.40, CacheRead: 0.005},
+	"gpt-5":         {Input: 1.25, Output: 10.00, CacheRead: 0.125},
+	"gpt-4.1":       {Input: 2.00, Output: 8.00, CacheRead: 0.50},
+	"gpt-4.1-mini":  {Input: 0.40, Output: 1.60, CacheRead: 0.10},
+	"gpt-4o":        {Input: 2.50, Output: 10.00, CacheRead: 1.25},
+	"gpt-4o-mini":   {Input: 0.15, Output: 0.60, CacheRead: 0.075},
+	"o3":            {Input: 2.00, Output: 8.00, CacheRead: 0.50},
+	"kimi-k3":       {Input: 0.60, Output: 2.50, CacheRead: 0.06},
 	// TypeSafe Jev (System One decision model, $42/Btok input, output free).
 	// "jev" prefix-matches jev-latest/jev-1.13.0 via the family-prefix fallback.
 	// typesafe/jev (bare, Command Code's id) bills $0.04/M input on GOAT+.

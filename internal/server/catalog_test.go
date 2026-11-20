@@ -42,8 +42,12 @@ func TestModelsDevProviderID(t *testing.T) {
 		"https://integrate.api.nvidia.com/v1": "nvidia",
 		"https://api.commandcode.ai":          "", // CommandCode carries its own metadata
 		"https://api.deepseek.com":            "deepseek",
-		"https://opencode.ai/zen/go/v1":       "opencode-go",
-		"https://api.example.com/v1":          "",
+		"https://api.openai.com/v1":           "openai", // OpenAI platform API (Responses wire)
+		// the ChatGPT/Codex backend has no models.dev entry — curated list +
+		// cross-provider enrichment instead
+		"https://chatgpt.com/backend-api/codex": "",
+		"https://opencode.ai/zen/go/v1":         "opencode-go",
+		"https://api.example.com/v1":            "",
 	}
 	for in, want := range cases {
 		if got := modelsDevProviderID(in); got != want {

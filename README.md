@@ -222,11 +222,62 @@ little from affinity. Disabled (default) changes nothing — and it compounds wi
 only when the session actually lands on the same connection. See
 [docs/routing.md](docs/routing.md) for the research behind these choices.
 
+## OpenAI: API key vs ChatGPT subscription
+
+Two separate first-class providers, matching the way the credentials actually
+work. They keep distinct prefixes so one route chain can be subscription-first
+with an API-key fallback:
+
+| provider | preset / prefix | auth | upstream |
+|---|---|---|---|
+| **OpenAI API** | `openai` / `oa` | platform API key (`sk-…`) | `https://api.openai.com/v1/responses` |
+| **OpenAI Codex** | `openai-codex` / `ocx` | ChatGPT Plus/Pro sign-in | `https://chatgpt.com/backend-api/codex/responses` |
+
+**OpenAI API key** — Dashboard → Providers → *OpenAI API (OA)* → `+ add`, paste
+the key from platform.openai.com. Billed per token; the preset curates
+chat/Responses models so embeddings/audio ids are never exposed by accident.
+
+**OpenAI Codex (ChatGPT subscription)** — Dashboard → Providers → *OpenAI Codex
+(OCX)* → `+ add`, type an account label, then **Sign in with ChatGPT**:
+
+1. the dashboard asks the server for a device code and shows
+   `https://auth.openai.com/codex/device` plus a short user code;
+2. you approve it in any browser (phone, another machine — nothing needs to
+   reach this host);
+3. the server polls, exchanges the authorization code, and writes the account
+   into `openai-codex` with its tokens in the `oauth_tokens` table. The browser
+   never receives a token.
+
+Repeat with a second label to pool multiple ChatGPT accounts (rotation,
+cooldown, failover, disable and remove all work per account). The CLI import
+path still works as a manual fallback:
+
+```bash
+yardmaster oauth import codex    # ~/.codex/auth.json → kind: codex
+```
+
+Subscription-first with an API-key fallback, in one route:
+
+```yaml
+routes:
+  - match: "gpt-*"
+    chain: [openai-codex, openai]   # ChatGPT plan first, then pay-as-you-go
+```
+
+Codex traffic is priced at **0** in request accounting (the plan already paid
+for those tokens); catalog prices stay on the model rows for reference. Native
+Responses clients keep their `include`, `reasoning`, `prompt_cache_key` and
+encrypted reasoning items verbatim; translated chat/Anthropic requests pick up
+Codex's `include: ["reasoning.encrypted_content"]`, `reasoning: {effort,
+summary: "auto"}` and a stable `prompt_cache_key` so consecutive turns hit the
+same upstream prompt cache.
+
 ## OAuth subscription upstreams
 
-Providers backed by a **CLI subscription login** instead of an API key. Import
-the CLI's local credentials, then paste the printed YAML into a provider's
-`auth:` block:
+Providers backed by a **CLI subscription login** instead of an API key. Codex
+and Z.ai start-plan sign in from the dashboard (above); every kind can also be
+seeded by importing the CLI's local credentials and pasting the printed YAML
+into a provider's `auth:` block:
 
 ```bash
 yardmaster oauth import claude-code   # ~/.claude/.credentials.json → kind: claude-code
@@ -277,6 +328,10 @@ How it works:
 - **Adapters are config, not code**: `kind` picks baked-in endpoints/client-ids
   for `claude-code`, `codex` and `qwen`; any other account sets `token_endpoint`
   + `client_id` directly (opencode's endpoints aren't publicly documented yet).
+- **codex** refreshes with OpenAI's form-encoded grant; rotated tokens persist
+  like every other kind. Dashboard accounts can be enabled/disabled and removed
+  individually — removal also deletes the `oauth_tokens` row and prunes the live
+  pool entry, so a deleted account cannot keep dispatching until a restart.
 - **qwen**: standard OAuth refresh (form-encoded grant) against Qwen Code's
   token endpoint; rotated refresh tokens persist like the other kinds. The
   token response's `resource_url` is ignored — point the provider `base_url`

@@ -268,6 +268,13 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 	if err := json.Unmarshal(body, &req); err != nil {
 		strictJSON = false
 	}
+	// a Responses client's own prompt_cache_key is the conversation id the
+	// Codex upstream prompt cache keys on — read it off the ORIGINAL body, since
+	// the hub normalization below drops it
+	cacheKey := ""
+	if req != nil {
+		cacheKey, _ = req["prompt_cache_key"].(string)
+	}
 	if clientWire == WireResponses && strictJSON && req != nil {
 		// normalize the Responses request to the chat hub; the raw body bytes
 		// stay original so a Responses-wire upstream gets a byte-exact request
@@ -327,6 +334,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 	// made. Off, or no session id on the request, changes nothing — plain
 	// routing.
 	session := sessionID(p.Reg.Config().Routing.Affinity, clientWire, r, req)
+	if session == "" {
+		session = strings.TrimSpace(cacheKey)
+	}
 
 	targets := p.Reg.Resolve(model, allowedModelsFor(r))
 	if len(targets) == 0 {
@@ -420,7 +430,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 			reqModel = tgt.ModelOverride
 		}
 		upModel := provider.UpstreamModel(tgt.Provider, reqModel)
-		httpReq, err := p.buildUpstream(r.Context(), tgt, clientWire, upModel, req, body, strictJSON, r.Header.Get("x-opencode-session"))
+		httpReq, err := p.buildUpstream(r.Context(), tgt, clientWire, upModel, req, body, strictJSON, session)
 		if err != nil {
 			lastErr = err.Error()
 			continue
@@ -511,8 +521,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 		rec.TokIn, rec.TokOut, rec.CacheRead, rec.CacheWrt = usage.In, usage.Out, usage.CacheR, usage.CacheW
 		if p.Cost != nil {
 			c := p.Cost(reqModel) // combo dispatch: price the natural model, not combo/<name>
-			rec.CostUSD = float64(usage.In)/1e6*c.Input + float64(usage.Out)/1e6*c.Output +
-				float64(usage.CacheR)/1e6*c.CacheRead + float64(usage.CacheW)/1e6*c.CacheWrite
+			rec.CostUSD = costFor(tgt, c, usage)
 		}
 		forwarded = true
 		break
@@ -542,7 +551,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 			qReqModel = quotaSkipped.ModelOverride
 		}
 		qUpModel := provider.UpstreamModel(quotaSkipped.Provider, qReqModel)
-		httpReq, err := p.buildUpstream(r.Context(), quotaSkipped, clientWire, qUpModel, req, body, strictJSON, r.Header.Get("x-opencode-session"))
+		httpReq, err := p.buildUpstream(r.Context(), quotaSkipped, clientWire, qUpModel, req, body, strictJSON, session)
 		if err == nil {
 			resp, err := p.do(quotaSkipped, httpReq)
 			if err == nil && resp.StatusCode < 400 {
@@ -566,9 +575,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 				rec.QueueMs = float64(queueDur.Milliseconds())
 				rec.TokIn, rec.TokOut, rec.CacheRead, rec.CacheWrt = usage.In, usage.Out, usage.CacheR, usage.CacheW
 				if p.Cost != nil {
-					c := p.Cost(qReqModel)
-					rec.CostUSD = float64(usage.In)/1e6*c.Input + float64(usage.Out)/1e6*c.Output +
-						float64(usage.CacheR)/1e6*c.CacheRead + float64(usage.CacheW)/1e6*c.CacheWrite
+					rec.CostUSD = costFor(quotaSkipped, p.Cost(qReqModel), usage)
 				}
 				forwarded = true
 			} else if err == nil {
@@ -681,13 +688,24 @@ func applyBodyOverrides(pv *config.Provider, body map[string]any) {
 
 // buildUpstream constructs the upstream request. For openai upstreams the
 // client body may need translation; for anthropic upstreams likewise.
-func (p *Proxy) buildUpstream(ctx context.Context, tgt *provider.Target, clientWire, upModel string, req map[string]any, rawBody []byte, strictJSON bool, clientSession string) (*http.Request, error) {
+func (p *Proxy) buildUpstream(ctx context.Context, tgt *provider.Target, clientWire, upModel string, req map[string]any, rawBody []byte, strictJSON bool, session string) (*http.Request, error) {
 	pv := tgt.Provider
 	url := strings.TrimRight(pv.BaseURL, "/")
 	var bodyOut []byte
+	// Codex subscription targets are identified by OAuth account kind, never by
+	// hostname: the pinned base URL is config, the *credential* is what the
+	// upstream's request contract follows.
+	var acct *config.OAuthAcct
+	if tgt.AuthType == "oauth" {
+		acct = findAcct(pv, tgt.AcctName)
+	}
+	codex := acct != nil && acct.Kind == "codex"
+	codexSession := codexSessionID(session, req)
 	opts := translate.Options{
 		InjectCacheControl: pv.InjectCacheControl,
 		AdaptiveThinking:   pv.AdaptiveThinking,
+		Codex:              codex,
+		SessionID:          codexSession,
 	}
 	// DeepSeek-family reasoning models reject assistant turns without
 	// reasoning_content while thinking mode is active (see translate.
@@ -710,6 +728,12 @@ func (p *Proxy) buildUpstream(ctx context.Context, tgt *provider.Target, clientW
 				var orig map[string]any
 				json.Unmarshal(rawBody, &orig)
 				orig["model"] = upModel
+				if codex {
+					// same-wire pass-through keeps the client's include/reasoning/
+					// prompt_cache_key verbatim; only fill what the Codex contract
+					// requires when the client left it out
+					fillCodexPassThrough(orig, codexSession)
+				}
 				applyBodyOverrides(pv, orig)
 				bodyOut, _ = json.Marshal(orig)
 			} else if pv.Wire == WireGemini {
@@ -769,7 +793,7 @@ func (p *Proxy) buildUpstream(ctx context.Context, tgt *provider.Target, clientW
 			chat["model"] = upModel
 			applyBodyOverrides(pv, chat)
 		}
-		bodyOut, _ = json.Marshal(translate.ChatReqToResponses(chat))
+		bodyOut, _ = json.Marshal(translate.ChatReqToResponsesOpts(chat, opts))
 		url += "/responses"
 	case pv.Wire == WireGemini:
 		// any client wire -> Gemini upstream. Chat wire is the hub: every
@@ -859,11 +883,8 @@ func (p *Proxy) buildUpstream(ctx context.Context, tgt *provider.Target, clientW
 		httpReq.Header.Del("x-api-key")
 		httpReq.Header.Set("Authorization", "Bearer "+tgt.APIKey)
 	}
-	for k, v := range pv.ExtraHeaders {
-		httpReq.Header.Set(k, v)
-	}
 	if pv.Session == "opencode" {
-		sid := clientSession
+		sid := session
 		if sid == "" {
 			sid = p.opencodeSession(pv.Name + ":" + tgt.APIKey)
 		}
@@ -873,11 +894,22 @@ func (p *Proxy) buildUpstream(ctx context.Context, tgt *provider.Target, clientW
 	// helpful attribution headers (zcode signing, below, replaces the UA)
 	httpReq.Header.Set("User-Agent", "github.com/bacnh85/yardmaster/"+p.Version)
 	if tgt.AuthType == "oauth" {
-		// the Copilot gateway requires the plugin identity (incl. its own
-		// User-Agent) — reasserted over the attribution UA above
-		if acct := findAcct(pv, tgt.AcctName); acct != nil && acct.Kind == "copilot" {
+		// subscription CLIs are identified by their client headers, and the
+		// attribution UA above would overwrite them — so the identity is
+		// reasserted here (order: attribution → CLI identity → extra_headers)
+		switch a := findAcct(pv, tgt.AcctName); {
+		case a != nil && a.Kind == "copilot":
 			copilotIdentity(httpReq)
+		case codex:
+			codexIdentityHeaders(httpReq, p.Version, codexSession)
+		case a != nil && a.Kind == "claude-code":
+			claudeCodeIdentity(httpReq)
 		}
+	}
+	// extra_headers is the FINAL user override: it must be able to replace even
+	// a subscription CLI's identity header (a gateway override, a beta flag)
+	for k, v := range pv.ExtraHeaders {
+		httpReq.Header.Set(k, v)
 	}
 	if pv.ZcodeSigning && !pv.StartPlan { // start-plan is on the gateway's permanent unsigned-path list
 		zc := p.zcodeManager()
@@ -956,14 +988,13 @@ func (p *Proxy) setOAuthAuth(h *http.Request, tgt *provider.Target, acct *config
 		h.Header.Set("x-app", "cli")
 		h.Header.Set("User-Agent", "claude-cli/2.0.0 (external, cli)")
 	case "codex":
-		// Codex/ChatGPT subscription: bearer on the responses wire
+		// Codex/ChatGPT subscription: bearer on the responses wire. Identity
+		// headers are (re)applied after the attribution UA in buildUpstream —
+		// see codexIdentityHeaders.
 		h.Header.Set("Authorization", "Bearer "+token)
 		if acct != nil && acct.AccountID != "" {
 			h.Header.Set("chatgpt-account-id", acct.AccountID)
 		}
-		h.Header.Set("OpenAI-Beta", "responses=experimental")
-		h.Header.Set("originator", "codex_cli_rs")
-		h.Header.Set("User-Agent", "codex_cli_rs/0.1.0")
 	case "gemini-cli":
 		// Gemini CLI subscription: Bearer access token (Google OAuth), not the
 		// x-goog-api-key static-key convention. NOTE: only useful against
@@ -1003,6 +1034,76 @@ func copilotIdentity(h *http.Request) {
 	h.Header.Set("X-GitHub-Api-Version", "2025-04-01")
 	h.Header.Set("x-vscode-user-agent-library-version", "electron-fetch")
 	h.Header.Set("X-Initiator", "user")
+}
+
+// codexIdentityHeaders sets the Codex CLI identity. sessionID (when known)
+// doubles as prompt_cache_key / session-id / x-client-request-id so
+// consecutive turns of one conversation hit the same upstream prompt cache
+// (Pi's Codex transport sends exactly this trio).
+func codexIdentityHeaders(h *http.Request, version, sessionID string) {
+	h.Header.Set("OpenAI-Beta", "responses=experimental")
+	h.Header.Set("originator", "codex_cli_rs")
+	h.Header.Set("User-Agent", "codex_cli_rs/0.1.0 (yardmaster/"+version+")")
+	if sessionID != "" {
+		sid := clampCacheKey(sessionID)
+		h.Header.Set("session-id", sid)
+		h.Header.Set("x-client-request-id", sid)
+	}
+}
+
+// claudeCodeIdentity sets the Claude Code client identity. buildUpstream sets
+// the attribution UA first; the subscription gateway keys on the CLI string.
+func claudeCodeIdentity(h *http.Request) {
+	h.Header.Set("User-Agent", "claude-cli/2.0.0 (external, cli)")
+}
+
+// clampCacheKey caps an upstream cache key/session id at 64 chars (OpenAI's
+// limit; longer values are rejected or truncated upstream).
+func clampCacheKey(k string) string {
+	if len(k) <= 64 {
+		return k
+	}
+	return k[:64]
+}
+
+// codexSessionID extracts the conversation id the upstream prompt cache keys
+// on: the caller's session header (affinity/opencode), else a Responses
+// client's own prompt_cache_key, else the openai `user` field.
+func codexSessionID(clientSession string, req map[string]any) string {
+	if v := strings.TrimSpace(clientSession); v != "" {
+		return clampCacheKey(v)
+	}
+	if req == nil {
+		return ""
+	}
+	if v, _ := req["prompt_cache_key"].(string); strings.TrimSpace(v) != "" {
+		return clampCacheKey(strings.TrimSpace(v))
+	}
+	if v, _ := req["user"].(string); strings.TrimSpace(v) != "" {
+		return clampCacheKey(strings.TrimSpace(v))
+	}
+	return ""
+}
+
+// fillCodexPassThrough completes a native Responses request aimed at the Codex
+// backend: client-supplied include/reasoning/prompt_cache_key are preserved
+// verbatim, and only the Codex-contract fields the client omitted are added.
+func fillCodexPassThrough(body map[string]any, sessionID string) {
+	if body["include"] == nil {
+		body["include"] = []any{"reasoning.encrypted_content"}
+	}
+	if body["store"] == nil {
+		body["store"] = false
+	}
+	// the Codex backend rejects non-streaming requests outright
+	// (`{"detail":"Stream must be set to true"}`) — a native Responses client
+	// asking for stream:false is served by folding the stream in forward().
+	if body["stream"] != true {
+		body["stream"] = true
+	}
+	if body["prompt_cache_key"] == nil && sessionID != "" {
+		body["prompt_cache_key"] = clampCacheKey(sessionID)
+	}
 }
 
 func (p *Proxy) setCopilotAuth(h *http.Request, tgt *provider.Target, acct *config.OAuthAcct) error {
@@ -1336,6 +1437,29 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, clientWire strin
 		}
 	}
 
+	// The Codex backend rejects stream:false outright, so buildUpstream always
+	// requests a stream. A non-streaming client is served by folding that
+	// stream back into the single response object it expects — before the
+	// same-wire and translation paths below, which both assume JSON.
+	if !stream && acctKind(tgt) == "codex" {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		if err != nil {
+			p.writeError(w, clientWire, 502, "upstream read: "+err.Error())
+			return Usage{Estimate: true}, sinceT(r, firstTouch)
+		}
+		touch()
+		obj := translate.ResponsesSSEToResponse(raw)
+		if obj == nil {
+			// no terminal event: a truncated stream must not read as a 200
+			p.writeError(w, clientWire, 502, "upstream stream ended without a terminal response event")
+			return Usage{Estimate: true}, sinceT(r, firstTouch)
+		}
+		folded, _ := json.Marshal(obj)
+		resp.Body = io.NopCloser(bytes.NewReader(folded))
+		resp.ContentLength = int64(len(folded))
+		resp.Header.Set("Content-Type", "application/json")
+	}
+
 	// upstream wire == client wire → byte-exact passthrough (fast path)
 	if tgt.Provider.Wire == clientWire {
 		copyHeaders(w, resp)
@@ -1456,6 +1580,34 @@ func connectionLabel(tgt *provider.Target) string {
 	// the clone, so a miss here means a mutated/foreign target — "unknown"
 	// beats guessing a wrong label or leaking the secret
 	return "unknown"
+}
+
+// costFor prices one dispatch. Subscription traffic (an OAuth account whose
+// kind bills by plan, e.g. Codex/ChatGPT or Claude Code) reports 0: the
+// dashboard must never claim pay-as-you-go spend for tokens a subscription
+// already paid for. Catalog prices stay on the model rows for reference.
+func costFor(tgt *provider.Target, c config.Cost, u Usage) float64 {
+	if tgt != nil && tgt.AuthType == "oauth" {
+		switch acctKind(tgt) {
+		case "codex", "claude-code":
+			return 0
+		}
+	}
+	return float64(u.In)/1e6*c.Input + float64(u.Out)/1e6*c.Output +
+		float64(u.CacheR)/1e6*c.CacheRead + float64(u.CacheW)/1e6*c.CacheWrite
+}
+
+// acctKind reports the OAuth account kind behind a target ("" when static).
+func acctKind(tgt *provider.Target) string {
+	if tgt == nil || tgt.AuthType != "oauth" || tgt.Provider == nil {
+		return ""
+	}
+	for _, a := range tgt.Provider.Auth.OAuth {
+		if a.Name == tgt.AcctName {
+			return a.Kind
+		}
+	}
+	return ""
 }
 
 // respToChatBody converts a Responses-API SSE stream into openai

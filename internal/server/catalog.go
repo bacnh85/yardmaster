@@ -40,6 +40,17 @@ type ModelMeta struct {
 // modelsDevURL is a var so tests can stub it.
 var modelsDevURL = "https://models.dev/api.json"
 
+// codexModelsVersion is the client_version the Codex backend requires on its
+// /codex/models endpoint (a missing/invalid value is a 400, and a version older
+// than a model's minimal_client_version hides that model). Keep it a plausible
+// current CLI version — the endpoint answers with the models THIS account can
+// use, so it stays correct as OpenAI ships new ids.
+var codexModelsVersion = "1.0.0"
+
+// codexModelsURL is a var so tests can point it at a stub. base_url already
+// carries the /codex suffix, so the path is base "/models".
+var codexModelsURL = "https://chatgpt.com/backend-api/codex/models"
+
 var (
 	modelsDevMu    sync.Mutex
 	modelsDevData  map[string]modelsDevProvider
@@ -104,6 +115,12 @@ func modelsDevProviderID(baseURL string) string {
 		return "ollama-cloud"
 	case strings.Contains(b, "integrate.api.nvidia.com"):
 		return "nvidia"
+	case strings.Contains(b, "api.openai.com"):
+		// OpenAI platform API (Responses wire): models.dev "openai" carries
+		// context/capability/pricing metadata. The ChatGPT backend
+		// (chatgpt.com/backend-api) has no models.dev entry — its curated list
+		// is enriched from the cross-provider index instead.
+		return "openai"
 	}
 	return ""
 }
@@ -355,6 +372,9 @@ func curatedMetas(pv *config.Provider, cached []ModelMeta, dev map[string]models
 // Carries per-model wire info when the upstream reports it
 // (supported_endpoints, e.g. CommandCode's ["/messages"] → anthropic).
 func (s *Server) upstreamModels(ctx context.Context, p *config.Provider) []ModelMeta {
+	if codex := s.codexAccount(p); codex != nil {
+		return s.codexCatalog(ctx, p, codex)
+	}
 	url := strings.TrimRight(p.BaseURL, "/") + "/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -432,6 +452,102 @@ func (s *Server) upstreamModels(ctx context.Context, p *config.Provider) []Model
 		mm.Image = slices.Contains(m.Architecture.InputModalities, "image")
 		mm.Reasoning = slices.Contains(m.SupportedParameters, "reasoning")
 		mm.ToolCall = slices.Contains(m.SupportedParameters, "tool_choice")
+		out = append(out, mm)
+	}
+	return out
+}
+
+// codexAccount returns the first enabled Codex OAuth account on p, or nil. A
+// Codex provider's catalog is account-scoped (plan, workspace, feature flags),
+// so discovery goes through the same credential dispatch uses.
+func (s *Server) codexAccount(p *config.Provider) *config.OAuthAcct {
+	if p == nil || p.Auth.Type != "oauth" {
+		return nil
+	}
+	for _, a := range p.Auth.OAuth {
+		if !a.Disabled && a.Kind == codexAccountKind {
+			return a
+		}
+	}
+	return nil
+}
+
+// codexCatalog lists the models one Codex account may use. The ChatGPT backend
+// has no public /models: the real endpoint lives under the private Codex API
+// and requires client_version. Everything is best-effort — a failed or
+// unusable response falls back to the pinned base_url /models probe (which
+// yields the curated list), so a subscription never shows an empty catalog.
+func (s *Server) codexCatalog(ctx context.Context, p *config.Provider, acct *config.OAuthAcct) []ModelMeta {
+	var token string
+	if s.Proxy != nil && s.Proxy.Pool != nil {
+		if t, err := s.Proxy.Pool.Token(ctx, p.Name, acct.Name); err == nil {
+			token = t
+		}
+	}
+	if token == "" {
+		token = acct.AccessTok // pool cold or refresh failed: try the stored seed
+	}
+	if token == "" {
+		return nil
+	}
+	url := codexModelsURL + "?client_version=" + codexModelsVersion
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("originator", "codex_cli_rs")
+	req.Header.Set("User-Agent", "codex_cli_rs/"+codexModelsVersion)
+	if acct.AccountID != "" {
+		req.Header.Set("chatgpt-account-id", acct.AccountID)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil
+	}
+	var body struct {
+		Models []struct {
+			Slug               string   `json:"slug"`
+			ID                 string   `json:"id"`
+			DisplayName        string   `json:"display_name"`
+			ContextWindow      int      `json:"context_window"`
+			MaxContextWindow   int      `json:"max_context_window"`
+			InputModalities    []string `json:"input_modalities"`
+			SupportedReasoning []struct {
+				Effort string `json:"effort"`
+			} `json:"supported_reasoning_levels"`
+			Visibility string `json:"visibility"`
+			Priority   int    `json:"priority"`
+		} `json:"models"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body) != nil {
+		return nil
+	}
+	out := make([]ModelMeta, 0, len(body.Models))
+	for _, m := range body.Models {
+		id := m.Slug
+		if id == "" {
+			id = m.ID
+		}
+		// "hide" models (internal review slots, reserve capacity) stay routable
+		// by id but must not clutter the dashboard picker
+		if id == "" || m.Visibility == "hide" {
+			continue
+		}
+		mm := ModelMeta{
+			ID: id, Name: m.DisplayName, Family: "responses",
+			Context: m.ContextWindow,
+			Image:   slices.Contains(m.InputModalities, "image"),
+			// reasoning-capable models are exactly the ones advertising levels
+			Reasoning: len(m.SupportedReasoning) > 0,
+			ToolCall:  true, // the Codex backend always carries tools
+		}
 		out = append(out, mm)
 	}
 	return out

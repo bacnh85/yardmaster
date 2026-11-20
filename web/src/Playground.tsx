@@ -8,6 +8,9 @@ export interface PgTarget {
   provider: string; // config provider name (key source)
   models: string[];
   connections: { label: string; suffix: string; disabled?: boolean }[]; // key picker options
+  // OAuth-backed providers pick an ACCOUNT instead of a static key: the
+  // server's key_index addresses the enabled account list in config order.
+  accounts?: { name: string; disabled: boolean }[];
 }
 
 /** Shared chat playground: model + key pickers, conversation thread, Enter-to-send.
@@ -30,7 +33,13 @@ export function Playground({ targets, model, onModel }: {
   const listRef = useRef<HTMLDivElement>(null);
 
   const effProvider = targets.some((t) => t.provider === provider) ? provider : target?.provider ?? "";
-  const keys = targets.find((t) => t.provider === effProvider)?.connections ?? [];
+  const effTarget = targets.find((t) => t.provider === effProvider);
+  // One picker for both credential kinds: oauth providers list their enabled
+  // accounts, static providers their key labels.
+  const keys = effTarget?.accounts?.length
+    ? effTarget.accounts.filter((a) => !a.disabled).map((a) => ({ label: a.name, suffix: "" }))
+    : effTarget?.connections ?? [];
+  const selectedKeyIndex = Math.min(keyIndex, Math.max(0, keys.length - 1));
   const modelOptions = targets.find((t) => t.provider === effProvider)?.models ?? [];
   // catalog-only/wildcard test (pgTargetsFor fallback): the tested id isn't in
   // the provider's exposed list — keep it selectable so the picker shows it
@@ -46,8 +55,8 @@ export function Playground({ targets, model, onModel }: {
     try {
       const single = messages.length === 1 && messages[0].role === "user";
       const body = single
-        ? { provider: effProvider, model, prompt: messages[0].text, key_index: keyIndex }
-        : { provider: effProvider, model, messages: messages.map((m) => ({ role: m.role, content: m.text })), key_index: keyIndex };
+        ? { provider: effProvider, model, prompt: messages[0].text, key_index: selectedKeyIndex }
+        : { provider: effProvider, model, messages: messages.map((m) => ({ role: m.role, content: m.text })), key_index: selectedKeyIndex };
       const res = (await post("playground", body)) as ProbeResult;
       thread.current = [...messages, { role: "assistant" as const, text: res.text || "(empty response)" }];
       setLast(res);
@@ -78,9 +87,9 @@ export function Playground({ targets, model, onModel }: {
         </div>
         <div className="field">
           <label htmlFor="pg-key">Select key</label>
-          <select id="pg-key" value={Math.min(keyIndex, Math.max(0, keys.length - 1))}
+          <select id="pg-key" value={selectedKeyIndex}
             onChange={(e) => setKeyIndex(Number(e.target.value))}>
-            {keys.map((c, i) => <option key={`${c.suffix}-${i}`} value={i}>{c.label || "key"} …{c.suffix}{c.disabled ? " (disabled)" : ""}</option>)}
+            {keys.map((c, i) => <option key={`${c.suffix}-${i}`} value={i}>{c.label || "key"} …{c.suffix}</option>)}
           </select>
         </div>
       </div>
