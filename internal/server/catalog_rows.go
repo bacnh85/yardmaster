@@ -22,6 +22,12 @@ type CatalogProvider struct {
 	Input     float64 `json:"input"`
 	Output    float64 `json:"output"`
 	CacheRead float64 `json:"cache_read"`
+	// Context/MaxOutput are THIS provider's own limits: the same id can carry a
+	// shorter window on one provider than another (ChatGPT's gpt-6.2-sol is
+	// 500000 against 1050000 elsewhere), so a merged row must not claim one
+	// number for all of them. 0 = unknown.
+	Context   int `json:"context"`
+	MaxOutput int `json:"max_output"`
 }
 
 // CatalogRow is one deduped model across all enabled providers. Same id on two
@@ -90,6 +96,7 @@ func (s *Server) catalogRows(ctx context.Context, exposedOnly bool) []CatalogRow
 				Exposed:  len(p.Models) == 0 || exposed[key],
 				ServedAs: servedAs(p.Prefix, m.ID),
 				Input:    m.Input, Output: m.Output, CacheRead: m.CacheRead,
+				Context: m.Context, MaxOutput: m.MaxOutput,
 			})
 		}
 	}

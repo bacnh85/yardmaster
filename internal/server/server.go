@@ -441,6 +441,12 @@ func lookupMeta(metas map[string]ModelMeta, id string) (ModelMeta, bool) {
 // path, so it must never fetch upstream OR models.dev (modelsDevCached, not
 // modelsDevSnapshot: the latter would retry a 15s fetch per request when
 // models.dev is down, serialized behind modelsDevMu).
+//
+// Prefixed providers also get "prefix/id" keys: the same id on two providers
+// carries DIFFERENT context/window/capabilities (openai gpt-5.4 is 1050000,
+// cmdcode's copy is 400000; ChatGPT gpt-6.2-sol is 500000, others 1050000), so
+// an advertised "prefix/id" must resolve to ITS provider's row — the bare-id
+// first-wins entry would report a sibling's numbers.
 func cachedCatalogMetas(providers []*config.Provider) map[string]ModelMeta {
 	out := map[string]ModelMeta{}
 	dev, devFlat := modelsDevCached()
@@ -449,19 +455,18 @@ func cachedCatalogMetas(providers []*config.Provider) map[string]ModelMeta {
 		var cached []ModelMeta
 		if ok {
 			cached = e.(catalogEntry).models
-			for _, mm := range cached {
-				k := canonModelID(mm.ID)
-				if _, dup := out[k]; !dup {
-					out[k] = mm
-				}
-			}
 		}
-		// curated ids the catalog omits — same enrichment the detail page gets,
-		// so /v1/models advertises context/capabilities for manual models too
-		for _, mm := range curatedMetas(p, cached, dev, devFlat) {
+		metas := append(append([]ModelMeta{}, cached...), curatedMetas(p, cached, dev, devFlat)...)
+		for _, mm := range metas {
 			k := canonModelID(mm.ID)
 			if _, dup := out[k]; !dup {
-				out[k] = mm
+				out[k] = mm // bare id: first provider wins (unprefixed advertisement)
+			}
+			if p.Prefix != "" {
+				pk := canonModelID(p.Prefix + "/" + mm.ID)
+				if _, dup := out[pk]; !dup {
+					out[pk] = mm // prefixed id: this provider's own row
+				}
 			}
 		}
 	}

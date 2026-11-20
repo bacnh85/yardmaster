@@ -1791,3 +1791,67 @@ func TestLoginThrottlePurge(t *testing.T) {
 		t.Fatal("requester's own fresh failure was purged")
 	}
 }
+
+// The same model id on two providers carries DIFFERENT context windows
+// (openai's gpt-5.4 advertises 1050000, CommandCode's copy 400000; ChatGPT's
+// gpt-6.2-sol 500000 against everyone else's 1050000). /v1/models advertises
+// "prefix/id", so enrichment must resolve each prefixed id to ITS OWN
+// provider's row — the bare-id first-wins entry reported a sibling's numbers
+// and told pi-router a 272k model had 1050k of context.
+func TestCachedCatalogMetasPrefixedRowsAreProviderOwn(t *testing.T) {
+	resetModelsDevCache()
+	t.Cleanup(resetModelsDevCache)
+	const gateway = "https://two-wires.example/v1"
+	catalogCache.Store(gateway, catalogEntry{models: []ModelMeta{
+		{ID: "shared-model", Family: "chat", Context: 400000, MaxOutput: 128000, Input: 1},
+	}, until: time.Now().Add(time.Hour)})
+	t.Cleanup(func() { catalogCache.Delete(gateway) })
+
+	providers := []*config.Provider{
+		// first: wins the bare id
+		{Name: "first", Prefix: "f", BaseURL: gateway, Wire: "openai"},
+		// second: same id, its own (smaller) window — the prefixed id must see it
+		{Name: "second", Prefix: "s", BaseURL: "https://own.example/v1", Wire: "responses"},
+	}
+	catalogCache.Store("https://own.example/v1", catalogEntry{models: []ModelMeta{
+		{ID: "shared-model", Family: "responses", Context: 272000, MaxOutput: 32000, Input: -1},
+	}, until: time.Now().Add(time.Hour)})
+	t.Cleanup(func() { catalogCache.Delete("https://own.example/v1") })
+
+	metas := cachedCatalogMetas(providers)
+	if mm := metas[canonModelID("shared-model")]; mm.Context != 400000 {
+		t.Fatalf("bare id must stay first-wins (400000): %+v", mm)
+	}
+	if mm := metas[canonModelID("s/shared-model")]; mm.Context != 272000 || mm.MaxOutput != 32000 {
+		t.Fatalf("prefixed id must carry its OWN provider's window, not a sibling's: %+v", mm)
+	}
+	if mm := metas[canonModelID("f/shared-model")]; mm.Context != 400000 {
+		t.Fatalf("prefixed id of the first provider: %+v", mm)
+	}
+	// the /v1/models lookup path resolves the advertised id to that same row
+	if mm, ok := lookupMeta(metas, "s/shared-model"); !ok || mm.Context != 272000 {
+		t.Fatalf("lookupMeta on an advertised prefixed id: %+v ok=%v", mm, ok)
+	}
+}
+
+// Prefixed keys must not manufacture entries for ids the provider does not
+// serve: an unprefixed provider's models get no "prefix/" alias.
+func TestCachedCatalogMetasNoPrefixNoAlias(t *testing.T) {
+	resetModelsDevCache()
+	t.Cleanup(resetModelsDevCache)
+	const bare = "https://bare.example/v1"
+	catalogCache.Store(bare, catalogEntry{models: []ModelMeta{
+		{ID: "bare-model", Family: "chat", Context: 8000},
+	}, until: time.Now().Add(time.Hour)})
+	t.Cleanup(func() { catalogCache.Delete(bare) })
+
+	metas := cachedCatalogMetas([]*config.Provider{
+		{Name: "bare", BaseURL: bare, Wire: "openai", Models: []string{"bare-model"}},
+	})
+	if _, ok := metas[canonModelID("/bare-model")]; ok {
+		t.Fatal("unprefixed provider must not emit a prefixed key")
+	}
+	if mm, ok := metas[canonModelID("bare-model")]; !ok || mm.Context != 8000 {
+		t.Fatalf("bare id: %+v ok=%v", mm, ok)
+	}
+}

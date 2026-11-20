@@ -542,6 +542,8 @@ func (s *Server) codexCatalog(ctx context.Context, p *config.Provider, acct *con
 		}
 		mm := ModelMeta{
 			ID: id, Name: m.DisplayName, Family: "responses",
+			// context_window is per-account and real (the CLI shows it);
+			// max_output_tokens is NOT reported — models.dev fills 128k.
 			Context: m.ContextWindow,
 			Image:   slices.Contains(m.InputModalities, "image"),
 			// reasoning-capable models are exactly the ones advertising levels

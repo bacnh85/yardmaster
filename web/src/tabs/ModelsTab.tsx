@@ -15,7 +15,8 @@ export interface CatalogRowUI {
   input: number; output: number; cache_read: number; // -1 = unknown price
   reasoning: boolean; tool_call: boolean; image: boolean; free: boolean; manual: boolean;
   providers: { name: string; prefix: string; exposed: boolean; served_as: string;
-               input: number; output: number; cache_read: number }[];
+               input: number; output: number; cache_read: number;
+               context?: number; max_output?: number }[];
   combos: string[]; // combo/<name> ids pooling this model
 }
 
@@ -30,6 +31,7 @@ export const toRow = (m: CatalogModel): CatalogRowUI => ({
   providers: (m.providers ?? []).map((p) => ({
     name: p.name, prefix: p.prefix ?? "", exposed: p.exposed, served_as: p.served_as,
     input: p.input ?? -1, output: p.output ?? -1, cache_read: p.cache_read ?? -1,
+    context: p.context ?? 0, max_output: p.max_output ?? 0,
   })),
   combos: m.combos ?? [],
 });
@@ -38,6 +40,24 @@ export const toRow = (m: CatalogModel): CatalogRowUI => ({
  *  a bare id on an unprefixed provider and the same served id twice collapse. */
 export const servedIds = (m: CatalogRowUI): string[] =>
   [...new Set([...m.providers.filter((p) => p.exposed).map((p) => p.served_as), ...m.combos])];
+
+/** Providers exposing this row that report a context window — the row's own
+/** The row's own `context`/`max_output` is only the FIRST provider's, but the
+ *  same id can be much shorter elsewhere (ChatGPT's gpt-6.2-sol is 272000
+ *  against 1050000 on cmdcode). When the exposed providers disagree, return
+ *  [min, max] so the cell can show the window that holds on every one of them
+ *  instead of one provider's number as if it were universal. */
+export const limitSpread = (m: CatalogRowUI, k: "context" | "max_output"): [number, number] | null => {
+  const vals = m.providers.filter((p) => p.exposed).map((p) => p[k] ?? 0).filter((v) => v > 0);
+  if (vals.length <= 1) return null;
+  const min = Math.min(...vals), max = Math.max(...vals);
+  return min === max ? null : [min, max];
+};
+
+/** "cmdcode-claude 1.1M · openai-codex 272K · …" for the spread cell's tooltip. */
+export const limitNote = (m: CatalogRowUI, k: "context" | "max_output"): string =>
+  m.providers.filter((p) => p.exposed && (p[k] ?? 0) > 0)
+    .map((p) => `${p.name} ${fmtTok(p[k] ?? 0)}`).join(" · ");
 
 /** Display name: strip the vendor namespace prefix ("deepseek/deepseek-v4-flash"
  *  → "deepseek-v4-flash") — the providers column already says who serves it.
@@ -208,6 +228,8 @@ export function ModelsTab() {
                 <tbody>
                   {visible.map((m) => {
                     const spread = priceSpread(m);
+                    const ctxSpread = limitSpread(m, "context");
+                    const outSpread = limitSpread(m, "max_output");
                     const open = expanded.has(m.id);
                     return (
                     <Fragment key={m.id}>
@@ -239,8 +261,16 @@ export function ModelsTab() {
                           ))}
                         </span>
                       </td>
-                      <td className="num">{m.context ? fmtTok(m.context) : "—"}</td>
-                      <td className="num col-md">{m.max_output ? fmtTok(m.max_output) : "—"}</td>
+                      <td className="num">
+                        {ctxSpread
+                          ? <span title={`${limitNote(m, "context")} — safe window for every provider`}>≤{fmtTok(ctxSpread[0])}</span>
+                          : m.context ? fmtTok(m.context) : "—"}
+                      </td>
+                      <td className="num col-md">
+                        {outSpread
+                          ? <span title={`${limitNote(m, "max_output")} — safe max output for every provider`}>≤{fmtTok(outSpread[0])}</span>
+                          : m.max_output ? fmtTok(m.max_output) : "—"}
+                      </td>
                       {spread ? (
                         <td className="num spread" colSpan={3} title="same model, different prices per provider — expand for details">
                           {fmtPrice(spread[0])}–{fmtPrice(spread[1])}

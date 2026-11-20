@@ -103,6 +103,7 @@ export interface CatalogProvider {
   name: string; wire: string; prefix?: string; exposed: boolean;
   served_as: string; // routable id on this provider: "prefix/model" or bare
   input: number; output: number; cache_read: number; // this provider's own $/Mtok
+  context?: number; max_output?: number; // this provider's own limits (0/absent = unknown)
 }
 export interface CatalogModel {
   id: string; name?: string; family: string; context?: number; max_output?: number;

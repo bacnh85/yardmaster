@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { toRow, sortPrice, filterRows, servedIds, priceSpread, displayName, DEFAULT_FILTERS, type CatalogRowUI } from "./tabs/ModelsTab";
+import { toRow, sortPrice, filterRows, servedIds, priceSpread, limitSpread, limitNote, displayName, DEFAULT_FILTERS, type CatalogRowUI } from "./tabs/ModelsTab";
 import { fmtPrice } from "./api";
 import { Playground, type PgTarget } from "./Playground";
 import { renderToString } from "react-dom/server";
@@ -97,6 +97,42 @@ describe("filterRows", () => {
     expect(priceSpread(hiddenDiff)).toBeNull();
   });
 
+  // The row's `context`/`max_output` is only the FIRST provider's — the same id
+  // can be much shorter on the copy a client actually routes to (ChatGPT's
+  // gpt-6.2-sol is 500000 against 1050000 elsewhere). The cell must show the
+  // safe window for every provider, not one provider's number as if universal.
+  it("contextSpread / maxOutputSpread: exposed providers disagreeing on limits", () => {
+    const codex = row({ id: "gpt-6.2-sol", context: 1050000, max_output: 128000, providers: [
+      { name: "cmdcode-claude", prefix: "cmd", exposed: true, served_as: "cmd/gpt-6.2-sol",
+        input: 8, output: 40, cache_read: 0.4, context: 1050000, max_output: 128000 },
+      { name: "openai-codex", prefix: "ocx", exposed: true, served_as: "ocx/gpt-6.2-sol",
+        input: 8, output: 40, cache_read: 0.4, context: 500000, max_output: 128000 },
+    ] });
+    expect(limitSpread(codex, "context")).toEqual([500000, 1050000]);
+    expect(limitSpread(codex, "max_output")).toBeNull(); // same max out everywhere
+    // equal windows → no spread, the single number is the truth
+    const same = row({ id: "eq", context: 400000, providers: [
+      { name: "a", prefix: "", exposed: true, served_as: "eq", input: 1, output: 2, cache_read: 0, context: 400000 },
+      { name: "b", prefix: "", exposed: true, served_as: "eq", input: 1, output: 2, cache_read: 0, context: 400000 },
+    ] });
+    expect(limitSpread(same, "context")).toBeNull();
+    // an unexposed provider (catalogue-only) must never widen the window
+    const hidden = row({ id: "hd", providers: [
+      { name: "a", prefix: "", exposed: true, served_as: "hd", input: 1, output: 2, cache_read: 0, context: 400000 },
+      { name: "b", prefix: "", exposed: false, served_as: "hd", input: 1, output: 2, cache_read: 0, context: 1000000 },
+    ] });
+    expect(limitSpread(hidden, "context")).toBeNull();
+    // unknown (0/absent) limits are not a disagreement
+    const unknown = row({ id: "u", providers: [
+      { name: "a", prefix: "", exposed: true, served_as: "u", input: 1, output: 2, cache_read: 0, context: 400000 },
+      { name: "b", prefix: "", exposed: true, served_as: "u", input: 1, output: 2, cache_read: 0 },
+    ] });
+    expect(limitSpread(unknown, "context")).toBeNull();
+    expect(limitSpread(unknown, "max_output")).toBeNull();
+    // the tooltip enumerates every exposed provider's own number
+    expect(limitNote(codex, "context")).toBe("cmdcode-claude 1.1M · openai-codex 500K");
+  });
+
   it("filters by provider config name (unexposed entries only match with exposedOnly off)", () => {
     // gpt-5.6's cc entry is catalog-only (exposed: false) → no match by default
     expect(filterRows(rows, { ...DEFAULT_FILTERS, provider: "cc" })).toEqual([]);
@@ -157,7 +193,8 @@ describe("toRow", () => {
   it("carries provider entries with prefix + served_as defaults", () => {
     const r = toRow({ id: "x", family: "chat", input: 0, output: 0, cache_read: 0, cache_write: 0,
       providers: [{ name: "zai", wire: "openai", exposed: true, served_as: "zai/x", input: 2, output: 8, cache_read: 0.2 }] });
-    expect(r.providers).toEqual([{ name: "zai", prefix: "", exposed: true, served_as: "zai/x", input: 2, output: 8, cache_read: 0.2 }]);
+    expect(r.providers).toEqual([{ name: "zai", prefix: "", exposed: true, served_as: "zai/x",
+      input: 2, output: 8, cache_read: 0.2, context: 0, max_output: 0 }]);
   });
 
   it("defaults absent combos to empty", () => {
