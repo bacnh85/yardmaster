@@ -99,6 +99,18 @@ func TestComboWeightedRR(t *testing.T) {
 	}
 }
 
+func TestComboWeightedRRAllWeightsBlank(t *testing.T) {
+	cfg := comboConfig()
+	cfg.Combos[0].Strategy = "weighted-rr"
+	reg := New(cfg)
+	for i, want := range []string{"opencode-go", "cmdcode", "opencode-go", "cmdcode"} {
+		targets := reg.Resolve("combo/deepseek-v4.1-flash", []string{"*"})
+		if len(targets) == 0 || targets[0].Provider.Name != want {
+			t.Fatalf("request %d: got %v, want %s first", i+1, names(targets), want)
+		}
+	}
+}
+
 func TestComboModelsAdvertised(t *testing.T) {
 	reg := New(comboConfig())
 	found := false

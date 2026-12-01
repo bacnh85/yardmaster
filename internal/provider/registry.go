@@ -150,21 +150,9 @@ func (r *Registry) comboMembers(cb *config.Combo) []comboMember {
 	}
 	if eff == "weighted-rr" && len(members) > 1 {
 		weights := make([]int, len(members))
-		any := false
+		// Treat each blank as 1, including when all weights are blank.
 		for i, m := range members {
-			if m.Weight > 0 {
-				any = true
-			}
-			weights[i] = m.Weight
-		}
-		// blank weight = 1: a literal 0 would starve the member (wrrPick never
-		// picks x < 0) — and the UI weight field is optional per row
-		if any {
-			for i, w := range weights {
-				if w == 0 {
-					weights[i] = 1
-				}
-			}
+			weights[i] = max(1, m.Weight)
 		}
 		head := wrrPick(&r.wrr, config.ComboID(cb.Name), weights, len(members))
 		rotated := make([]*config.ComboMember, 0, len(members))
