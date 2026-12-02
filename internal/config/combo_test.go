@@ -71,6 +71,21 @@ func TestComboValidation(t *testing.T) {
 			c.Combos[0].Members = []*ComboMember{{Provider: "a"}, {Provider: "j", Model: "jev"}}
 		}, "cannot mix"},
 		{"unknown strategy", func(c *Config) { c.Combos[0].Strategy = "latency" }, "strategy must be priority|weighted-rr"},
+		{"adaptive chat", func(c *Config) { c.Combos[0].Strategy = "adaptive" }, ""},
+		{"adaptive one member", func(c *Config) {
+			c.Combos[0].Strategy = "adaptive"
+			c.Combos[0].Members = c.Combos[0].Members[:1]
+		}, "at least two members"},
+		{"adaptive decision", func(c *Config) {
+			c.Combos[0].Strategy, c.Combos[0].Type = "adaptive", "decision"
+		}, "requires a chat combo"},
+		{"adaptive with weights", func(c *Config) {
+			c.Combos[0].Strategy, c.Combos[0].Members[0].Weight = "adaptive", 2
+		}, "weights require strategy weighted-rr"},
+		{"adaptive global", func(c *Config) { c.Routing.Strategy = "adaptive" }, "routing.strategy must be"},
+		{"adaptive route", func(c *Config) {
+			c.Routes = []*Route{{Match: "m", Chain: []string{"a", "b"}, Strategy: "adaptive"}}
+		}, "strategy must be priority|weighted-rr"},
 		{"weight on priority", func(c *Config) { c.Combos[0].Members[0].Weight = 3 }, "weights require strategy weighted-rr"},
 		{"weight with global weighted-rr ok", func(c *Config) {
 			c.Routing = Routing{Strategy: "weighted-rr"}

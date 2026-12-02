@@ -1252,6 +1252,9 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				}
 				if len(members) > 0 {
 					cb.Members = members
+					if cb.Strategy == "adaptive" && len(members) == 1 {
+						cb.Strategy = "priority"
+					}
 					combos = append(combos, cb)
 				}
 			}

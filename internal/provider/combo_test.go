@@ -42,6 +42,28 @@ func keysOf(tgts []*Target) []string {
 	return out
 }
 
+func TestAdaptiveComboResolveMetadata(t *testing.T) {
+	const model = "combo/deepseek-v4.1-flash"
+	cfg := comboConfig()
+	cfg.Combos[0].Strategy = "adaptive"
+	reg := New(cfg)
+	targets := reg.Resolve(model, []string{"*"})
+	if len(targets) != 4 || targets[0].ComboStrategy != "adaptive" || targets[0].AdaptiveGen == 0 || targets[0].ComboMember != 0 || targets[2].ComboMember != 1 {
+		t.Fatal("adaptive metadata missing or member order changed")
+	}
+	wide := comboConfig()
+	wide.Combos[0].Strategy = "adaptive"
+	wide.Providers[1].Auth.Keys = []string{"a", "b", "c", "d", "e", "f", "g"}
+	reg.Reload(wide)
+	if got := reg.Resolve(model, []string{"*"}); len(got) != 8 || got[0].AdaptiveGen != 0 || got[7].ComboMember != 1 {
+		t.Fatal("cap must leave a truncated two-member list unrankable")
+	}
+	reg.Reload(cfg)
+	if got := reg.Resolve(model, []string{"*"}); got[0].AdaptiveGen <= targets[0].AdaptiveGen {
+		t.Fatal("reload did not advance adaptive generation")
+	}
+}
+
 func TestComboResolve(t *testing.T) {
 	reg := New(comboConfig())
 	tgts := reg.Resolve("combo/deepseek-v4.1-flash", []string{"*"})

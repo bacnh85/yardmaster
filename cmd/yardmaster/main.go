@@ -93,6 +93,7 @@ func cmdRun(args []string) {
 	p.Pool = pool
 	p.Version = version
 	p.DumpDir = os.Getenv("YARDMASTER_DUMP_DIR")
+	p.EnableComboDiagnostics(os.Getenv("YARDMASTER_COMBO_DIAGNOSTICS"))
 	srv := server.New(p, keys, st, *cfgPath, cfg.AdminPassword, version)
 	srv.StartQuotaRefresher(60 * time.Second) // quotaTTL: bounds skip_when_exhausted staleness
 	srv.StartRetentionPruner(time.Hour)       // request-history pruning per config retention_days

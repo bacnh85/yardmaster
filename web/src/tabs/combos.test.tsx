@@ -22,6 +22,15 @@ describe("draftOf/parseDraft round-trip", () => {
     expect(back).toEqual({ ...rest, members: [row.members[0], { provider: "cmdcode", model: "deepseek-v4.1-flash" }] });
   });
 
+  it("keeps adaptive and explicit priority distinct from inherit, without hidden weights", () => {
+    const d = draftOf({ ...row, strategy: "adaptive" });
+    expect(d.strategy).toBe("adaptive");
+    const saved = parseDraft(d);
+    expect(saved.strategy).toBe("adaptive");
+    expect(saved.members.every((m) => m.weight === undefined)).toBe(true);
+    expect(parseDraft({ ...draftOf(saved), strategy: "priority" }).strategy).toBe("priority");
+  });
+
   it("inherit strategy and empty member fields stay absent", () => {
     const back = parseDraft({ name: "x", type: "chat", strategy: "", members: [{ provider: "p", model: "", keys: [], weight: "" }] });
     expect(back.strategy).toBeUndefined();

@@ -13,10 +13,13 @@ export interface ComboDraft {
   members: { provider: string; model: string; keys: string[]; weight: string }[];
 }
 
+const comboStrategy = (value?: string) =>
+  value === "priority" || value === "weighted-rr" || value === "adaptive" ? value : "";
+
 export const draftOf = (c: ComboRow): ComboDraft => ({
   name: c.name,
   type: c.type === "decision" ? "decision" : "chat",
-  strategy: c.strategy === "weighted-rr" ? "weighted-rr" : c.strategy === "priority" ? "priority" : "",
+  strategy: comboStrategy(c.strategy),
   members: c.members.map((m) => ({
     provider: m.provider,
     // legacy combos carry a top-level model that members defaulted to —
@@ -30,12 +33,12 @@ export const draftOf = (c: ComboRow): ComboDraft => ({
 export const parseDraft = (d: ComboDraft): ComboRow => ({
   name: d.name.trim(),
   ...(d.type === "decision" ? { type: "decision" } : {}),
-  ...(d.strategy === "weighted-rr" ? { strategy: "weighted-rr" } : d.strategy === "priority" ? { strategy: "priority" } : {}),
+  ...(comboStrategy(d.strategy) ? { strategy: comboStrategy(d.strategy) } : {}),
   members: d.members.map((m) => ({
     provider: m.provider.trim(),
     ...(m.model.trim() ? { model: m.model.trim() } : {}),
     ...(m.keys.length > 0 ? { keys: m.keys } : {}),
-    ...(m.weight.trim() && parseInt(m.weight, 10) > 0 ? { weight: parseInt(m.weight, 10) } : {}),
+    ...((!d.strategy || d.strategy === "weighted-rr") && parseInt(m.weight, 10) > 0 ? { weight: parseInt(m.weight, 10) } : {}),
   })),
 });
 
@@ -128,6 +131,7 @@ export function CombosTab() {
     try {
       const next = parseDraft(draft);
       if (!next.name || next.members.length === 0) throw new Error("name and at least one member are required");
+      if (next.strategy === "adaptive" && next.members.length < 2) throw new Error("adaptive requires at least two members");
       if (next.members.some((m) => !m.model)) throw new Error("every member needs a provider and a model");
       // PUT swaps the whole list: replace the edited entry (or append)
       const list = combos.some((c) => c.name === next.name)
@@ -197,7 +201,7 @@ export function CombosTab() {
                       <td className="col-lg">{c.members.map((m) => (
                         <span key={m.provider} className="mono faint" style={{ marginRight: 8, fontSize: 13 }}>{m.provider} · {m.model || "?"}</span>
                       ))}</td>
-                      <td>{c.strategy === "weighted-rr" ? "weighted-rr" : "priority"}</td>
+                      <td>{comboStrategy(c.strategy) || "inherit"}</td>
                       <td className="n">{fmtN(t.requests)}</td>
                       <td className="n col-md">{t.requests > 0 ? fmtPct(t.failovers, t.requests) : "–"}</td>
                       <td>
@@ -296,6 +300,7 @@ export function CombosTab() {
                 onChange={(e) => setDraft((d) => d && ({
                   ...d,
                   type: e.target.value,
+                  strategy: e.target.value === "decision" && d.strategy === "adaptive" ? "priority" : d.strategy,
                   // switching type prunes members whose provider can't serve it
                   // (unset members stay — they're placeholders, not illegal)
                   members: d.members.filter((m) => !m.provider || providersForType(provReq.data?.providers ?? [], e.target.value).some((p) => p.name === m.provider)),
@@ -307,11 +312,19 @@ export function CombosTab() {
             </div>
             <div className="field">
               <label htmlFor="cb-strategy">strategy</label>
-              <select id="cb-strategy" value={draft.strategy} onChange={(e) => setDraft({ ...draft, strategy: e.target.value })}>
-                <option value="">priority (default)</option>
+              <select id="cb-strategy" value={draft.strategy} onChange={(e) => setDraft({
+                ...draft,
+                strategy: e.target.value,
+                members: e.target.value === "adaptive" ? draft.members.map((m) => ({ ...m, weight: "" })) : draft.members,
+              })}>
+                <option value="">inherit global strategy</option>
+                <option value="priority">priority</option>
                 <option value="weighted-rr">weighted-rr</option>
+                {draft.type === "chat" && <option value="adaptive">adaptive</option>}
               </select>
-              <div className="field-hint">priority = member order, rest as fallbacks · weighted-rr = spread by weights</div>
+              <div className="field-hint">{draft.strategy === "adaptive"
+                ? "Favors faster members and keeps healthy session pins. Use only with interchangeable, similarly priced members."
+                : "Priority tries members in order. Weighted round-robin spreads traffic by weight."}</div>
             </div>
           </div>
 

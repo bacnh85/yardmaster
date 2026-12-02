@@ -18,15 +18,19 @@ type Target struct {
 	AuthType      string // static | oauth
 	AcctName      string // oauth account name (empty for static)
 	ModelOverride string // combo requests: the natural upstream id (empty = use requested)
+	ComboStrategy string // effective combo strategy; empty for non-combos
+	ComboMember   int    // configured member ordinal, independent of rotation
+	AdaptiveGen   uint64 // nonzero only for adaptive pools within the target cap
 }
 
 // Registry resolves models to ordered dispatch targets and owns per-key limiters.
 type Registry struct {
-	mu       sync.RWMutex
-	cfg      *config.Config
-	limiters sync.Map // "provider:key" -> *auth.Limiter
-	wrr      sync.Map // route match -> *uint64 (weighted-rr pick counter)
-	rr       sync.Map // provider name -> *uint64 (round_robin key counter)
+	mu         sync.RWMutex
+	cfg        *config.Config
+	generation uint64   // under mu; zero is reserved for no adaptive ranking
+	limiters   sync.Map // "provider:key" -> *auth.Limiter
+	wrr        sync.Map // route match -> *uint64 (weighted-rr pick counter)
+	rr         sync.Map // provider name -> *uint64 (round_robin key counter)
 
 	// WildcardCatalog lists the catalog ids a wildcard (empty Models) provider
 	// can serve, for advertisement of prefixed wildcard providers (openrouter
@@ -36,7 +40,7 @@ type Registry struct {
 }
 
 func New(cfg *config.Config) *Registry {
-	return &Registry{cfg: cfg}
+	return &Registry{cfg: cfg, generation: 1}
 }
 
 // Reload swaps the config atomically (hot reload).
@@ -44,6 +48,7 @@ func (r *Registry) Reload(cfg *config.Config) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cfg = cfg
+	r.generation++
 }
 
 func (r *Registry) Config() *config.Config {
@@ -136,40 +141,40 @@ func comboClone(p *config.Provider, member *config.ComboMember) *config.Provider
 // comboMember is one resolved member: its provider scoped to the selected
 // connections, plus the upstream model id to dispatch under.
 type comboMember struct {
-	p     *config.Provider
-	model string
+	p       *config.Provider
+	model   string
+	ordinal int
 }
 
 // comboMembers maps combo members to scoped providers: priority order by
 // default; weighted-rr rotates the head proportionally (same shape as routes).
-func (r *Registry) comboMembers(cb *config.Combo) []comboMember {
+func (r *Registry) comboMembers(cb *config.Combo, strategy string) []comboMember {
 	members := cb.Members
-	eff := cb.Strategy
-	if eff == "" {
-		eff = r.cfg.Routing.Strategy
-	}
-	if eff == "weighted-rr" && len(members) > 1 {
+	head := 0
+	if strategy == "weighted-rr" && len(members) > 1 {
 		weights := make([]int, len(members))
 		// Treat each blank as 1, including when all weights are blank.
 		for i, m := range members {
 			weights[i] = max(1, m.Weight)
 		}
-		head := wrrPick(&r.wrr, config.ComboID(cb.Name), weights, len(members))
-		rotated := make([]*config.ComboMember, 0, len(members))
-		rotated = append(rotated, members[head])
-		rotated = append(rotated, members[:head]...)
-		rotated = append(rotated, members[head+1:]...)
-		members = rotated
+		head = wrrPick(&r.wrr, config.ComboID(cb.Name), weights, len(members))
 	}
 	out := make([]comboMember, 0, len(members))
-	for _, m := range members {
+	for i := range members {
+		ordinal := i
+		if i == 0 {
+			ordinal = head
+		} else if i <= head {
+			ordinal = i - 1
+		}
+		m := members[ordinal]
 		for _, p := range r.cfg.Providers {
 			if p.Name == m.Provider {
 				model := m.Model
 				if model == "" {
 					model = cb.Model
 				}
-				out = append(out, comboMember{p: comboClone(p, m), model: model})
+				out = append(out, comboMember{p: comboClone(p, m), model: model, ordinal: ordinal})
 				break
 			}
 		}
@@ -182,15 +187,27 @@ func (r *Registry) comboMembers(cb *config.Combo) []comboMember {
 // providers may curate different ids for the same model), each target carrying
 // that member's model as the dispatch override.
 func (r *Registry) comboTargets(cb *config.Combo) []*Target {
+	strategy := cb.Strategy
+	if strategy == "" {
+		strategy = r.cfg.Routing.Strategy
+	}
+	if strategy == "" {
+		strategy = "priority"
+	}
 	var targets []*Target
-	for _, m := range r.comboMembers(cb) {
+	for _, m := range r.comboMembers(cb, strategy) {
 		for _, t := range r.buildTargets([]*config.Provider{m.p}, m.model, m.model, false) {
 			t.ModelOverride = m.model
+			t.ComboStrategy, t.ComboMember = strategy, m.ordinal
 			targets = append(targets, t)
 		}
 	}
 	if len(targets) > 8 {
 		targets = targets[:8] // same failover fan-out cap as the route path
+	} else if strategy == "adaptive" {
+		for _, t := range targets {
+			t.AdaptiveGen = r.generation
+		}
 	}
 	return targets
 }

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,7 +62,9 @@ type Proxy struct {
 
 	// affinity holds session→connection pins (prompt-cache routing); only
 	// consulted when config.Routing.Affinity.Enabled
-	affinity AffinityStore
+	affinity  AffinityStore
+	adaptive  adaptiveScores
+	comboDiag *comboDiagnostics // set once at startup; nil unless piloting a combo
 
 	zc     *zcode.Manager // zai zcode_signing parity (lazy — see zcodeManager)
 	zcOnce sync.Once
@@ -346,16 +349,35 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 		return
 	}
 
-	pinnedConn := ""
+	base := targets
+	var pinned *provider.Target
 	if providerName, conn, ok := p.affinityLookup(session); ok {
 		var pos int
 		targets, pos = reorderForAffinity(targets, providerName, conn)
 		if pos >= 0 {
-			pinnedConn = conn // bound connection is live in this chain
+			pinned = targets[pos]
 		}
 	}
-
+	legacy := targets // pre-adaptive order, including affinity preference
+	pool := adaptivePoolKey{combo: model, stream: stream}
+	if targets[0].AdaptiveGen != 0 {
+		targets = p.adaptiveOrder(base, legacy, pinned, pool)
+	}
 	activeID := fmt.Sprintf("%d-%d", start.UnixNano(), rand.Int63n(1e9))
+	var diag *comboDiagnostics
+	var observed comboAttempt
+	if p.comboDiag != nil && model == p.comboDiag.combo && targets[0].ComboStrategy != "" {
+		diag = p.comboDiag
+		pin := "none"
+		if pinned != nil {
+			pin = "kept"
+			if targets[0] != pinned {
+				pin = "bypassed"
+			}
+		}
+		observed = comboAttempt{request: activeID, strategy: targets[0].ComboStrategy, pin: pin, stream: stream, size: comboSize(len(body))}
+	}
+
 	var usage Usage
 	var ttft time.Duration
 	var queueDur time.Duration // dispatch-throttle wait (serving attempt)
@@ -388,34 +410,34 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 		// (same shape as a cooling target), but remember the first such target —
 		// stale quota data must never hard-block availability, so if every
 		// target is quota-skipped the first one is attempted anyway (fail open).
-		if tgt.Provider.SkipWhenExhausted && p.QuotaExhausted != nil && p.QuotaExhausted(tgt.Provider.Name) {
-			if quotaSkipped == nil {
+		if p.quotaBlocked(tgt) {
+			if quotaSkipped == nil || slices.Index(legacy, tgt) < slices.Index(legacy, quotaSkipped) {
 				quotaSkipped = tgt
 			}
 			lastErr = fmt.Sprintf("%s: quota exhausted", tgt.Provider.Name)
 			continue
 		}
 
-		// dispatch throttle (e.g. Z.ai 1302 protection)
+		// Skip cooling connections before taking a dispatch limiter ticket.
 		limKey := tgt.APIKey
 		if tgt.AuthType == "oauth" {
 			limKey = "oauth:" + tgt.AcctName
-			// quota-cooled oauth accounts are skipped, not burned as a failover attempt
-			if p.Pool != nil && p.Pool.Cooling(tgt.Provider.Name, tgt.AcctName) {
+		}
+		if p.targetCooling(tgt) {
+			if tgt.AuthType == "oauth" {
 				lastErr = fmt.Sprintf("%s: account %s cooling down", tgt.Provider.Name, tgt.AcctName)
 				if u := p.Pool.Until(tgt.Provider.Name, tgt.AcctName); u.After(cooledUntil) {
 					cooledUntil = u
 				}
-				continue
-			}
-		} else if p.Cd != nil && p.Cd.Cooling(tgt.Provider.Name, limKey) {
-			// rate-limited / breaker-tripped static keys are skipped too
-			lastErr = fmt.Sprintf("%s: key cooling down", tgt.Provider.Name)
-			if u := p.Cd.Until(tgt.Provider.Name, limKey); u.After(cooledUntil) {
-				cooledUntil = u
+			} else {
+				lastErr = fmt.Sprintf("%s: key cooling down", tgt.Provider.Name)
+				if u := p.Cd.Until(tgt.Provider.Name, limKey); u.After(cooledUntil) {
+					cooledUntil = u
+				}
 			}
 			continue
 		}
+		observed.wait = 0
 		if lim := p.Reg.Limiter(tgt.Provider, limKey); lim != nil {
 			w0 := time.Now()
 			if err := lim.Wait(r.Context()); err != nil {
@@ -423,6 +445,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 				return
 			}
 			queueDur = time.Since(w0)
+			observed.wait = queueDur
 		}
 
 		reqModel := model // combo requests dispatch under the natural model id
@@ -436,13 +459,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 			continue
 		}
 
-		resp, err := p.do(tgt, httpReq)
+		resp, err := p.comboDispatch(tgt, httpReq, upModel, pool, diag, &observed)
 		if err != nil {
-			// transport-level death of the PINNED connection proves it dead
-			// just like an HTTP failure does — clear the pin so the session
-			// re-binds on the next served request (only the pinned target's
-			// own failure clears; a later-chain failure says nothing)
-			if attempt == 0 && pinnedConn != "" && connectionLabel(tgt) == pinnedConn {
+			if tgt == pinned {
 				p.affinityClear(session)
 			}
 			lastErr = err.Error()
@@ -464,11 +483,8 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 		// specific 400/401/403s (unknown model id, bad key) should fall through the
 		// chain. The last upstream error is forwarded if nothing serves the request.
 		if resp.StatusCode >= 400 {
-			// the PINNED connection just proved dead — clear the pin so the
-			// session re-binds to whatever serves next (a dead connection
-			// must not be re-pinned). Only the pinned target's own failure
-			// clears: a later-chain failure says nothing about the pin.
-			if attempt == 0 && pinnedConn != "" && connectionLabel(tgt) == pinnedConn {
+			// Only an actual failure of the pinned target clears its binding.
+			if tgt == pinned {
 				p.affinityClear(session)
 			}
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -535,6 +551,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 		// pricing.
 		fmt.Printf("all targets quota-exhausted, attempting %s anyway (fail-open)\n", quotaSkipped.Provider.Name)
 		qLimKey := quotaSkipped.APIKey
+		observed.wait, observed.failOpen = 0, true
 		if quotaSkipped.AuthType == "oauth" {
 			qLimKey = "oauth:" + quotaSkipped.AcctName
 		}
@@ -545,6 +562,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 				return
 			}
 			queueDur = time.Since(w0)
+			observed.wait = queueDur
 		}
 		qReqModel := model
 		if quotaSkipped.ModelOverride != "" {
@@ -553,7 +571,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 		qUpModel := provider.UpstreamModel(quotaSkipped.Provider, qReqModel)
 		httpReq, err := p.buildUpstream(r.Context(), quotaSkipped, clientWire, qUpModel, req, body, strictJSON, session)
 		if err == nil {
-			resp, err := p.do(quotaSkipped, httpReq)
+			resp, err := p.comboDispatch(quotaSkipped, httpReq, qUpModel, pool, diag, &observed)
 			if err == nil && resp.StatusCode < 400 {
 				if quotaSkipped.AuthType == "oauth" && p.Pool != nil {
 					p.Pool.MarkResult(quotaSkipped.Provider.Name, quotaSkipped.AcctName, 200, "") // reset cooldown ladder
@@ -581,7 +599,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 			} else if err == nil {
 				// failed open and the upstream said no — same accounting as
 				// an in-loop hop so the cooldown ladder learns about it
-				if pinnedConn != "" && connectionLabel(quotaSkipped) == pinnedConn {
+				if quotaSkipped == pinned {
 					p.affinityClear(session) // dead pin must not survive
 				}
 				b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

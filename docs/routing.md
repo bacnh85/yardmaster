@@ -124,9 +124,46 @@ behavior exactly:
    flip-flops between chains and gains little. Disabled (default) = zero
    behavior change.
 
+### Adaptive chat combos (opt-in)
+
+Set `strategy: adaptive` on a chat combo with at least two interchangeable,
+similarly priced members and no member weights. See the two-member example in
+[`config.example.yaml`](../config.example.yaml). Keep a subscription-first
+chain with a paid backup on `priority`: adaptive does not infer cost tiers.
+This strategy is not available on global routing, ordinary routes, or decision
+combos.
+
+An eligible session pin still wins. Otherwise Yardmaster favors the member
+whose first eligible connection has the lowest recent upstream first-byte
+latency (excluding local dispatch wait). It starts by sampling the candidates
+with the fewest samples, rotating ties, until each has five usable samples.
+Samples go stale after five minutes without an update. Once warm, every tenth unpinned
+choice samples a member in rotation to detect recovery. Timeouts and errors
+are handled by existing cooldowns and failover, not treated as fast samples.
+Streams and non-streaming responses learn separately; scores stay in memory
+and reset on config reload. Only the first member changes; its key order and
+the original fallback order remain. With fewer than two eligible members, or
+more than eight expanded dispatch targets, the combo uses priority and
+affinity behavior instead.
+
+For a canary, set `YARDMASTER_COMBO_DIAGNOSTICS=combo/<name>` at process start
+to log bounded per-attempt measurements for that alias under either strategy.
+`request` is a proxy-generated correlation ID. `call` is the actual 1-based upstream call number (not the candidate index
+from `X-Yardmaster-Attempts`); `dropped` is the cumulative diagnostic drop
+count. Measure the first meaningful text, reasoning, or tool delta at the
+client: the routing signal measures accepted first body bytes, not necessarily
+meaningful output. Diagnostics never log prompts, credentials, session IDs,
+or raw errors.
+
+To roll back, restore the previous strategy in the Combos editor, or edit YAML
+and reload. Choose explicit `priority` if you do not want to inherit global
+`weighted-rr`. When editing YAML down to one member, change the strategy in the
+same edit; deleting a provider in the dashboard automatically downgrades a
+surviving one-member adaptive combo to `priority`.
+
 ### Rejected / deferred
 
-- Latency-based, least-busy, cost-based, usage-headroom routing — no payoff at
+- Fleet-wide latency ranking, least-busy, cost-based, usage-headroom routing — no payoff at
   this fleet size.
 - Random key pick — round_robin spreads quota deterministically.
 - 401/403 dead-key cooling — cheap follow-up if bad keys become a nuisance.

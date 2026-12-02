@@ -28,8 +28,9 @@ func TestCombosAPI(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	cfg := &config.Config{
-		Listen: ":0",
-		Keys:   []*config.Key{{Key: "ar-agent", Name: "pi", Allow: []string{"*"}}},
+		Listen:  ":0",
+		Routing: config.Routing{Strategy: "weighted-rr"},
+		Keys:    []*config.Key{{Key: "ar-agent", Name: "pi", Allow: []string{"*"}}},
 		Providers: []*config.Provider{
 			{Name: "a", BaseURL: up.URL, Wire: "openai", Auth: config.AuthConf{Keys: []string{"k1"}, KeyLabels: []string{"main"}}},
 			{Name: "b", BaseURL: up.URL, Wire: "openai", Auth: config.AuthConf{Keys: []string{"k2"}}},
@@ -92,12 +93,12 @@ func TestCombosAPI(t *testing.T) {
 		t.Fatalf("PUT invalid combo: %d %s", code, body)
 	}
 	// PUT valid: two combos
-	code, body = admin("PUT", "combos", `[{"name":"x","model":"m","members":[{"provider":"a","keys":["main"]},{"provider":"b"}]},{"name":"y","model":"m2","members":[{"provider":"b"}]}]`)
+	code, body = admin("PUT", "combos", `[{"name":"x","model":"m","strategy":"adaptive","members":[{"provider":"a","keys":["main"]},{"provider":"b"}]},{"name":"y","model":"m2","members":[{"provider":"b"}]}]`)
 	if code != 200 {
 		t.Fatalf("PUT combos: %d %s", code, body)
 	}
 	_, body = admin("GET", "combos", "")
-	if err := json.Unmarshal(body, &list); err != nil || len(list.Combos) != 2 || list.Combos[0].Members[0].Keys[0] != "main" {
+	if err := json.Unmarshal(body, &list); err != nil || len(list.Combos) != 2 || list.Combos[0].Strategy != "adaptive" || list.Combos[0].Members[0].Keys[0] != "main" {
 		t.Fatalf("PUT round-trip: %s", body)
 	}
 
@@ -118,7 +119,7 @@ func TestCombosAPI(t *testing.T) {
 	if len(list.Combos) != 2 {
 		t.Fatalf("want both combos alive, got %d: %s", len(list.Combos), body)
 	}
-	if names := list.Combos[0].Members; len(names) != 1 || names[0].Provider != "b" {
+	if names := list.Combos[0].Members; len(names) != 1 || names[0].Provider != "b" || list.Combos[0].Strategy != "priority" || list.Combos[1].Strategy != "" {
 		t.Fatalf("combo x member not scrubbed: %s", body)
 	}
 }

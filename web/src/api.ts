@@ -89,7 +89,7 @@ export interface ComboRow {
   name: string;
   model?: string; // optional natural id; absent = per-member models (required per member)
   type?: string; // "chat" (default) | "decision" — decision = classifier members only
-  strategy?: string; // "priority" (default) | "weighted-rr"
+  strategy?: string; // inherit if empty | "priority" | "weighted-rr" | "adaptive" (chat only)
   members: ComboMemberRow[];
 }
 export interface ComboUsageRow {

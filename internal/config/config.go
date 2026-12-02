@@ -163,7 +163,7 @@ type Combo struct {
 	Name     string         `yaml:"name" json:"name"`                     // exposed id is combo/<name>
 	Model    string         `yaml:"model" json:"model"`                   // optional natural id; empty = per-member ids
 	Type     string         `yaml:"type,omitempty" json:"type,omitempty"` // "" | chat | decision
-	Strategy string         `yaml:"strategy" json:"strategy"`             // "" inherit | priority | weighted-rr
+	Strategy string         `yaml:"strategy" json:"strategy"`             // "" inherit | priority | weighted-rr | adaptive (chat only)
 	Members  []*ComboMember `yaml:"members" json:"members"`
 }
 
@@ -564,8 +564,14 @@ func (c *Config) Validate() error {
 		if len(cb.Members) == 0 {
 			return fmt.Errorf("combo %q needs at least one member", cb.Name)
 		}
-		if cb.Strategy != "" && cb.Strategy != "priority" && cb.Strategy != "weighted-rr" {
-			return fmt.Errorf("combo %q: strategy must be priority|weighted-rr", cb.Name)
+		switch cb.Strategy {
+		case "", "priority", "weighted-rr":
+		case "adaptive":
+			if cb.Type == "decision" || len(cb.Members) < 2 {
+				return fmt.Errorf("combo %q: adaptive requires a chat combo with at least two members", cb.Name)
+			}
+		default:
+			return fmt.Errorf("combo %q: strategy must be priority|weighted-rr|adaptive", cb.Name)
 		}
 		eff := cb.Strategy
 		if eff == "" {

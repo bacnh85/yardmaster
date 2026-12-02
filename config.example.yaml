@@ -316,7 +316,7 @@ routes:
 # combos:
 #   - name: deepseek-v4.1-flash          # exposed as combo/deepseek-v4.1-flash
 #     model: deepseek-v4.1-flash
-#     strategy: weighted-rr              # "" inherit | priority | weighted-rr
+#     strategy: weighted-rr              # "" inherit | priority | weighted-rr | adaptive (chat only)
 #     members:
 #       - provider: opencode-go
 #         model: deepseek-v4-flash       # opencode's id for the same model
@@ -325,6 +325,13 @@ routes:
 #         model: deepseek/deepseek-v4.1-flash
 #       - provider: deepseek
 #         keys: [main]                   # pin one connection by label
+# Adaptive chat combo: only use members with equivalent behavior and pricing.
+#   - name: equivalent-chat
+#     strategy: adaptive                # no weights; keep paid backups on priority
+#     model: model-both-providers-serve
+#     members:
+#       - provider: mirror-a
+#       - provider: mirror-b
 # Decision-model combo (Jev across classifier providers) — no combo model:
 #   - name: jev
 #     type: decision
