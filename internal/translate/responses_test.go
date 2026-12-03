@@ -99,6 +99,40 @@ func TestResponsesRespToChat(t *testing.T) {
 	if u["prompt_tokens"] != 10 || u["completion_tokens"] != 5 || u["cache_read_tokens"] != 4 {
 		t.Fatalf("bad usage: %v", u)
 	}
+	// openai-standard dialect: pi reads only prompt_tokens_details.cached_tokens
+	det, _ := u["prompt_tokens_details"].(map[string]any)
+	if det["cached_tokens"] != 4 {
+		t.Fatalf("prompt_tokens_details.cached_tokens = %v, want 4 (usage=%v)", det["cached_tokens"], u)
+	}
+}
+
+// responsesUsageToChat must emit BOTH the house field (DB accounting) and the
+// openai-standard dialect (client display). Regression for the responses path
+// missing the 7be7e59 anthropic fix.
+func TestResponsesUsageToChatEmitsCachedTokensDialect(t *testing.T) {
+	got := responsesUsageToChat(map[string]any{
+		"input_tokens": 200, "output_tokens": 7,
+		"input_tokens_details": map[string]any{"cached_tokens": 192},
+	})
+	if got["prompt_tokens"] != 200 || got["completion_tokens"] != 7 {
+		t.Fatalf("base usage = %v", got)
+	}
+	if got["cache_read_tokens"] != 192 {
+		t.Fatalf("cache_read_tokens = %v, want 192", got["cache_read_tokens"])
+	}
+	det, _ := got["prompt_tokens_details"].(map[string]any)
+	if det == nil || det["cached_tokens"] != 192 {
+		t.Fatalf("prompt_tokens_details = %v, want cached_tokens 192", got["prompt_tokens_details"])
+	}
+
+	// absent details: neither field may be fabricated
+	bare := responsesUsageToChat(map[string]any{"input_tokens": 9, "output_tokens": 1})
+	if _, ok := bare["cache_read_tokens"]; ok {
+		t.Fatalf("fabricated cache_read_tokens: %v", bare)
+	}
+	if _, ok := bare["prompt_tokens_details"]; ok {
+		t.Fatalf("fabricated prompt_tokens_details: %v", bare)
+	}
 }
 
 func TestResp2ChatStream(t *testing.T) {

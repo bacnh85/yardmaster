@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	cryptorand "crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -719,6 +721,11 @@ func (p *Proxy) buildUpstream(ctx context.Context, tgt *provider.Target, clientW
 	}
 	codex := acct != nil && acct.Kind == "codex"
 	codexSession := codexSessionID(session, req)
+	if codex && codexSession == "" {
+		// no client identity at all: fall back to a stable per-key+model hint
+		// so the upstream prompt cache can actually route to a warm machine.
+		codexSession = codexFallbackSession(ctx, upModel)
+	}
 	opts := translate.Options{
 		InjectCacheControl: pv.InjectCacheControl,
 		AdaptiveThinking:   pv.AdaptiveThinking,
@@ -1101,6 +1108,17 @@ func codexSessionID(clientSession string, req map[string]any) string {
 		return clampCacheKey(strings.TrimSpace(v))
 	}
 	return ""
+}
+
+// codexFallbackSession derives a stable upstream routing hint when the client
+// sent no session identity at all: one inbound key + one model = one upstream
+// routing group (prompt_cache_key biases routing; prefix matching still
+// governs reuse, so concurrent conversations of one client coexist fine).
+// sha256 keeps the internal key label out of upstream headers and yields a
+// ≤64-char key-safe value. Pure function — zero state, same value every turn.
+func codexFallbackSession(ctx context.Context, model string) string {
+	sum := sha256.Sum256([]byte(InboundKey(ctx) + "|" + model))
+	return "ym-" + hex.EncodeToString(sum[:12]) // 27 chars
 }
 
 // fillCodexPassThrough completes a native Responses request aimed at the Codex

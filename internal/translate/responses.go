@@ -268,7 +268,11 @@ func responsesUsageToChat(u map[string]any) map[string]any {
 	in, out := asInt(u["input_tokens"]), asInt(u["output_tokens"])
 	m := map[string]any{"prompt_tokens": in, "completion_tokens": out, "total_tokens": in + out}
 	if d := asMap(u["input_tokens_details"]); d != nil {
-		m["cache_read_tokens"] = asInt(d["cached_tokens"])
+		cr := asInt(d["cached_tokens"])
+		m["cache_read_tokens"] = cr
+		// openai-standard dialect — pi reads only this shape (same fix the
+		// anthropic path got in 7be7e59)
+		m["prompt_tokens_details"] = map[string]any{"cached_tokens": cr}
 	}
 	return m
 }

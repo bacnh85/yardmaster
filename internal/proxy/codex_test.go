@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -254,6 +255,131 @@ func TestCodexSessionHeadersFromPromptCacheKey(t *testing.T) {
 	}
 }
 
+// A client that sends NO session identity at all (pi via the router: no
+// x-session-id header, no prompt_cache_key, no user field) still gets a stable
+// upstream routing hint, so the Codex prompt cache can land on a warm machine
+// on the next turn. Without it the backend routes freely and hits collapse.
+func TestCodexFallbackSessionFromInboundKey(t *testing.T) {
+	up, srv := newCodexUpstream(t)
+	p := codexProxy(t, srv.URL)
+	// mirror the real server: InboundKey rides the request context, set by wrap
+	h := func(key string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			p.ServeChat(w, r.WithContext(WithInboundKey(r.Context(), key)))
+		}
+	}
+	ts := httptest.NewServer(h("PI Agent"))
+	defer ts.Close()
+
+	send := func(text string) {
+		req, _ := http.NewRequest("POST", ts.URL,
+			strings.NewReader(`{"model":"gpt-5.6-luna","stream":true,
+				"messages":[{"role":"user","content":"`+text+`"}]}`))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		io.ReadAll(resp.Body)
+	}
+	send("ping")
+
+	want := codexFallbackSession(WithInboundKey(context.Background(), "PI Agent"), "gpt-5.6-luna")
+	if !strings.HasPrefix(want, "ym-") || len(want) != 27 {
+		t.Fatalf("fallback session shape = %q", want)
+	}
+	if got := up.body["prompt_cache_key"]; got != want {
+		t.Fatalf("prompt_cache_key = %v, want %q", got, want)
+	}
+	for _, h := range []string{"session-id", "x-client-request-id"} {
+		if got := up.headers.Get(h); got != want {
+			t.Fatalf("%s = %q, want %q", h, got, want)
+		}
+	}
+
+	// Stable across turns: a second request gets the same hint.
+	send("ping2")
+	if got := up.body["prompt_cache_key"]; got != want {
+		t.Fatalf("second turn prompt_cache_key = %v, want stable %q", got, want)
+	}
+
+	// Distinct inbound keys / models must not share a routing group.
+	if other := codexFallbackSession(WithInboundKey(context.Background(), "Win11 Dev"), "gpt-5.6-luna"); other == want {
+		t.Fatalf("two inbound keys collided on one routing hint: %q", want)
+	}
+	if codexFallbackSession(WithInboundKey(context.Background(), "PI Agent"), "gpt-6.2-sol") == want {
+		t.Fatalf("two models collided on one routing hint: %q", want)
+	}
+
+	// A different inbound key on the wire yields its own hint end-to-end.
+	ts2 := httptest.NewServer(h("Win11 Dev"))
+	defer ts2.Close()
+	req, _ := http.NewRequest("POST", ts2.URL,
+		strings.NewReader(`{"model":"gpt-5.6-luna","stream":true,
+			"messages":[{"role":"user","content":"ping"}]}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	io.ReadAll(resp.Body)
+	if got := up.body["prompt_cache_key"]; got == want {
+		t.Fatalf("a second inbound key reused %q instead of its own group", want)
+	}
+}
+
+// Precedence guard: a client that DOES send an identity keeps it — the
+// fallback may never overwrite a real conversation id.
+func TestCodexFallbackSessionIgnoredWhenClientSendsIdentity(t *testing.T) {
+	up, srv := newCodexUpstream(t)
+	p := codexProxy(t, srv.URL)
+	ts := httptest.NewServer(http.HandlerFunc(p.ServeChat))
+	defer ts.Close()
+
+	req, _ := http.NewRequest("POST", ts.URL,
+		strings.NewReader(`{"model":"gpt-5.6-luna","stream":true,
+			"messages":[{"role":"user","content":"ping"}]}`))
+	req.Header.Set("x-session-id", "sess-abc")
+	req = req.WithContext(WithInboundKey(req.Context(), "PI Agent"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	io.ReadAll(resp.Body)
+
+	if got := up.body["prompt_cache_key"]; got != "sess-abc" {
+		t.Fatalf("prompt_cache_key = %v, want the client's sess-abc", got)
+	}
+}
+
+// Non-codex providers on the same wire must NOT receive a synthesized hint:
+// prompt_cache_key stays absent when the client sent none.
+func TestCodexFallbackSessionNotAppliedToPlainOpenAI(t *testing.T) {
+	up, srv := newCodexUpstream(t)
+	p := codexProxy(t, srv.URL)
+	p.Reg.Config().Providers[0].Auth = config.AuthConf{
+		Type: "static", Keys: []string{"sk-test"}, KeyLabels: []string{"OA test"},
+	}
+	ts := httptest.NewServer(http.HandlerFunc(p.ServeChat))
+	defer ts.Close()
+
+	req, _ := http.NewRequest("POST", ts.URL,
+		strings.NewReader(`{"model":"gpt-5.6-luna","stream":true,
+			"messages":[{"role":"user","content":"ping"}]}`))
+	req = req.WithContext(WithInboundKey(req.Context(), "PI Agent"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	io.ReadAll(resp.Body)
+
+	if got, ok := up.body["prompt_cache_key"]; ok {
+		t.Fatalf("plain openai provider got a codex routing hint: %v", got)
+	}
+}
+
 // A non-streaming chat client against Codex: the upstream is asked to stream
 // (stream:false is a 400 there) and the SSE is folded back into one JSON
 // completion with usage. This is what the dashboard playground and retest do.
@@ -295,6 +421,25 @@ func TestCodexNonStreamingChatIsFolded(t *testing.T) {
 	usage, _ := out["usage"].(map[string]any)
 	if usage["prompt_tokens"] != float64(12) || usage["completion_tokens"] != float64(3) {
 		t.Fatalf("usage = %v", usage)
+	}
+	// the fold must forward the openai-standard cached-tokens dialect: pi's
+	// status bar reads ONLY prompt_tokens_details.cached_tokens, so without it
+	// a real cache hit displays as CH0%.
+	det, _ := usage["prompt_tokens_details"].(map[string]any)
+	if det["cached_tokens"] != float64(4) {
+		t.Fatalf("prompt_tokens_details.cached_tokens = %v, want 4 (usage=%v)", det["cached_tokens"], usage)
+	}
+	if usage["cache_read_tokens"] != float64(4) {
+		t.Fatalf("cache_read_tokens = %v, want 4", usage["cache_read_tokens"])
+	}
+	// and the store records the hit, so the dashboard/soak query sees it
+	time.Sleep(700 * time.Millisecond) // store flushes on a 500ms ticker
+	rows, err := p.Store.Recent(10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].CacheRead != 4 {
+		t.Fatalf("store CacheRead = %+v, want 4", rows)
 	}
 }
 
