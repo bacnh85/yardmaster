@@ -95,6 +95,7 @@ func cmdRun(args []string) {
 	p.DumpDir = os.Getenv("YARDMASTER_DUMP_DIR")
 	p.EnableComboDiagnostics(os.Getenv("YARDMASTER_COMBO_DIAGNOSTICS"))
 	srv := server.New(p, keys, st, *cfgPath, cfg.AdminPassword, version)
+	srv.ConfigureSSO(cfg.SSO)
 	srv.StartQuotaRefresher(60 * time.Second) // quotaTTL: bounds skip_when_exhausted staleness
 	srv.StartRetentionPruner(time.Hour)       // request-history pruning per config retention_days
 	go srv.WarmCatalogs(context.Background())
@@ -119,8 +120,12 @@ func cmdRun(args []string) {
 		}
 	}()
 
-	fmt.Printf("yardmaster %s listening on %s (db: %s, providers: %d, keys: %d)\n",
-		version, cfg.Listen, cfg.DBPath, len(cfg.Providers), len(cfg.Keys))
+	ssoStatus := "disabled"
+	if cfg.SSO != nil && cfg.SSO.Enabled {
+		ssoStatus = cfg.SSO.EffectiveProviderName()
+	}
+	fmt.Printf("yardmaster %s listening on %s (db: %s, providers: %d, keys: %d, sso: %s)\n",
+		version, cfg.Listen, cfg.DBPath, len(cfg.Providers), len(cfg.Keys), ssoStatus)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fatal(err)
 	}

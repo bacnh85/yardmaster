@@ -135,6 +135,45 @@ docker compose run --rm --entrypoint yardmaster yardmaster version
 Images are published to GHCR (`ghcr.io/bacnh85/yardmaster`) by GitHub Actions
 on every push to `main` and every `v*` tag, for `linux/amd64` + `linux/arm64`.
 
+## SSO (Pocket ID / OIDC)
+
+The admin dashboard supports OpenID Connect (OIDC) SSO alongside (or instead of)
+`admin_password`. Agent API keys (`/v1/*`) are unaffected.
+
+1. **Create an OIDC Client in Pocket ID** (or any standard OIDC provider):
+   - **Callback URL**: `https://<your-yardmaster-host>/admin/auth/callback`
+     (or `http://localhost:8787/admin/auth/callback` locally).
+   - **PKCE**: enabled (Yardmaster always sends S256 PKCE). You can configure a
+     **Public Client** (no `client_secret`) or a confidential client.
+   - **Allowed User Groups** (Pocket ID): optionally restrict who can sign in.
+
+2. **Configure in `config.yaml` or the Settings tab**:
+   ```yaml
+   sso:
+     enabled: true
+     provider_name: "Pocket ID"
+     issuer_url: "https://id.example.com"
+     client_id: "your-client-id"
+     # client_secret: "..." # optional for public PKCE clients, or set YARDMASTER_SSO_CLIENT_SECRET
+     # allowed_emails: ["you@example.com"]
+     # allowed_groups: ["admins"]
+     # auto_redirect: false
+     # disable_password_login: false
+   ```
+   If neither `allowed_emails` nor `allowed_groups` is set, any user
+   authenticated by the IdP is granted admin access. `allowed_emails` requires
+   `email_verified: true` from the provider. When both `allowed_emails` and
+   `allowed_groups` are set, matching either email or group grants access.
+
+3. **Reverse proxy & break-glass recovery**:
+   - Behind a reverse proxy terminating TLS, either set `redirect_url`
+     explicitly (recommended) or enable `trust_proxy: true` so Yardmaster
+     honors `X-Forwarded-Proto` and `X-Forwarded-Host`.
+   - Test SSO in a private window before enabling `disable_password_login`. To
+     regain local password access later, set `disable_password_login: false`
+     and a non-empty `admin_password` in `config.yaml`, then send `SIGHUP` (or
+     restart).
+
 ## Provider config
 
 ```yaml

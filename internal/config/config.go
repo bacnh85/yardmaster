@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 type Config struct {
 	Listen        string           `yaml:"listen"`
 	AdminPassword string           `yaml:"admin_password"`
+	SSO           *SSOConfig       `yaml:"sso,omitempty"`
 	DBPath        string           `yaml:"db_path"`
 	RetentionDays int              `yaml:"retention_days" json:"retention_days"` // prune requests older than this; 0 = keep forever
 	Routing       Routing          `yaml:"routing"`
@@ -24,6 +26,106 @@ type Config struct {
 	Combos        []*Combo         `yaml:"combos"`
 	Keys          []*Key           `yaml:"keys"`
 	Costs         map[string]*Cost `yaml:"costs"` // $ per 1M tokens, overrides defaults
+}
+
+// SSOConfig configures OpenID Connect (OIDC) Single Sign-On for the admin
+// dashboard (e.g., Pocket ID, Authentik, Keycloak). ClientSecret uses json:"-"
+// so it never serializes into admin API responses.
+type SSOConfig struct {
+	Enabled              bool     `yaml:"enabled" json:"enabled"`
+	ProviderName         string   `yaml:"provider_name,omitempty" json:"provider_name,omitempty"`
+	IssuerURL            string   `yaml:"issuer_url" json:"issuer_url"`
+	ClientID             string   `yaml:"client_id" json:"client_id"`
+	ClientSecret         string   `yaml:"client_secret,omitempty" json:"-"`
+	RedirectURL          string   `yaml:"redirect_url,omitempty" json:"redirect_url,omitempty"`
+	Scopes               []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
+	AllowedEmails        []string `yaml:"allowed_emails,omitempty" json:"allowed_emails,omitempty"`
+	AllowedGroups        []string `yaml:"allowed_groups,omitempty" json:"allowed_groups,omitempty"`
+	GroupsClaim          string   `yaml:"groups_claim,omitempty" json:"groups_claim,omitempty"`
+	DisablePasswordLogin bool     `yaml:"disable_password_login,omitempty" json:"disable_password_login,omitempty"`
+	AutoRedirect         bool     `yaml:"auto_redirect,omitempty" json:"auto_redirect,omitempty"`
+	TrustProxy           bool     `yaml:"trust_proxy,omitempty" json:"trust_proxy,omitempty"`
+	LogoutURL            string   `yaml:"logout_url,omitempty" json:"logout_url,omitempty"`
+}
+
+// EffectiveProviderName returns the configured display label or "SSO".
+func (s *SSOConfig) EffectiveProviderName() string {
+	if s == nil {
+		return "SSO"
+	}
+	if n := strings.TrimSpace(s.ProviderName); n != "" {
+		return n
+	}
+	return "SSO"
+}
+
+// EffectiveClientSecret returns the client secret from config or, if unset,
+// from YARDMASTER_SSO_CLIENT_SECRET. The boolean reports whether it came from env.
+func (s *SSOConfig) EffectiveClientSecret() (string, bool) {
+	if s != nil && s.ClientSecret != "" {
+		return s.ClientSecret, false
+	}
+	if env := os.Getenv("YARDMASTER_SSO_CLIENT_SECRET"); env != "" {
+		return env, true
+	}
+	return "", false
+}
+
+// EffectiveScopes returns the OIDC scopes to request, defaulting to
+// ["openid", "email", "profile"] and ensuring "openid" is included. When using
+// default scopes and the default "groups" claim with allowed_groups configured,
+// "groups" is appended automatically.
+func (s *SSOConfig) EffectiveScopes() []string {
+	var out []string
+	hasCustomScopes := false
+	if s != nil {
+		for _, sc := range s.Scopes {
+			sc = strings.TrimSpace(sc)
+			if sc != "" && !slices.Contains(out, sc) {
+				out = append(out, sc)
+				hasCustomScopes = true
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = []string{"openid", "email", "profile"}
+	} else if !slices.Contains(out, "openid") {
+		out = append([]string{"openid"}, out...)
+	}
+	if !hasCustomScopes && s != nil && len(s.AllowedGroups) > 0 && s.EffectiveGroupsClaim() == "groups" && !slices.Contains(out, "groups") {
+		out = append(out, "groups")
+	}
+	return out
+}
+
+// EffectiveGroupsClaim returns the ID token / UserInfo claim key holding
+// user groups, defaulting to "groups".
+func (s *SSOConfig) EffectiveGroupsClaim() string {
+	if s == nil {
+		return "groups"
+	}
+	if c := strings.TrimSpace(s.GroupsClaim); c != "" {
+		return c
+	}
+	return "groups"
+}
+
+// Clone returns a deep copy of SSOConfig (nil-safe).
+func (s *SSOConfig) Clone() *SSOConfig {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.Scopes = slices.Clone(s.Scopes)
+	cp.AllowedEmails = slices.Clone(s.AllowedEmails)
+	cp.AllowedGroups = slices.Clone(s.AllowedGroups)
+	return &cp
+}
+
+// PasswordLoginDisabled reports whether password/Basic-Auth login is disabled
+// in favor of SSO.
+func (c *Config) PasswordLoginDisabled() bool {
+	return c != nil && c.SSO != nil && c.SSO.Enabled && c.SSO.DisablePasswordLogin
 }
 
 // Routing holds fleet-wide defaults; empty fields inherit the built-in
@@ -382,14 +484,57 @@ func (c *Config) Defaults() {
 	if c.DBPath == "" {
 		c.DBPath = "yardmaster.db"
 	}
-	if c.AdminPassword == "" {
+	// Never silently inject the default "admin" password when SSO is enabled:
+	// an unset admin_password stays empty (fail-closed) rather than opening a
+	// weak default credential on disk after a dashboard config save.
+	if c.AdminPassword == "" && (c.SSO == nil || !c.SSO.Enabled) {
 		c.AdminPassword = "admin"
 	}
+}
+
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("must be a valid http(s) URL")
+	}
+	return nil
 }
 
 func (c *Config) Validate() error {
 	if c.RetentionDays < 0 {
 		return fmt.Errorf("retention_days must be >= 0 (0 = keep forever)")
+	}
+	if s := c.SSO; s != nil {
+		if !s.Enabled && s.DisablePasswordLogin {
+			return fmt.Errorf("sso.disable_password_login requires sso.enabled: true")
+		}
+		if s.Enabled {
+			s.ProviderName = strings.TrimSpace(s.ProviderName)
+			s.IssuerURL = strings.TrimSpace(s.IssuerURL)
+			s.ClientID = strings.TrimSpace(s.ClientID)
+			s.RedirectURL = strings.TrimSpace(s.RedirectURL)
+			s.GroupsClaim = strings.TrimSpace(s.GroupsClaim)
+			s.LogoutURL = strings.TrimSpace(s.LogoutURL)
+			if s.IssuerURL == "" {
+				return fmt.Errorf("sso.issuer_url is required when sso.enabled is true")
+			}
+			if err := validateHTTPURL(s.IssuerURL); err != nil {
+				return fmt.Errorf("sso.issuer_url %w", err)
+			}
+			if s.ClientID == "" {
+				return fmt.Errorf("sso.client_id is required when sso.enabled is true")
+			}
+			if s.RedirectURL != "" {
+				if err := validateHTTPURL(s.RedirectURL); err != nil {
+					return fmt.Errorf("sso.redirect_url %w", err)
+				}
+			}
+			if s.LogoutURL != "" {
+				if err := validateHTTPURL(s.LogoutURL); err != nil {
+					return fmt.Errorf("sso.logout_url %w", err)
+				}
+			}
+		}
 	}
 	// affinity: 0 ttl_s means "use the default" (applied lazily by the proxy
 	// via EffectiveTTL — left 0 here so Validate stays side-effect-light and
@@ -700,9 +845,31 @@ func (c *Config) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".yardmaster-cfg-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

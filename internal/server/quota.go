@@ -1031,7 +1031,7 @@ func (s *Server) StartQuotaRefresher(interval time.Duration) (stop func()) {
 // StartQuotaRefresher). 0/absent retention = no-op. Returns a stop func for
 // tests; the production caller ignores it.
 func (s *Server) StartRetentionPruner(interval time.Duration) (stop func()) {
-	if s.Proxy == nil || s.Store == nil {
+	if s.Store == nil {
 		return func() {}
 	}
 	quit := make(chan struct{})
@@ -1043,6 +1043,12 @@ func (s *Server) StartRetentionPruner(interval time.Duration) (stop func()) {
 		for {
 			select {
 			case <-ticker.C:
+				now := time.Now()
+				_ = s.Store.PruneAdminSessions(now)
+				s.pruneMemorySessions(now)
+				if s.Proxy == nil || s.Proxy.Reg == nil {
+					continue
+				}
 				days := s.Proxy.Reg.Config().RetentionDays
 				if days <= 0 {
 					continue

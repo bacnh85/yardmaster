@@ -37,9 +37,12 @@ type Server struct {
 	ConfigPath string
 	Version    string
 
-	adminMu   sync.Mutex
-	adminPass string
-	sessions  map[string]time.Time
+	adminMu       sync.Mutex
+	adminPass     string
+	syncAdminPass bool
+	sessions      map[string]store.AdminSession
+	sso           *ssoManager
+	configMu      sync.Mutex
 	// login throttle: per client IP consecutive failure count + ban deadline.
 	// Keyed by the raw host part of RemoteAddr — no trusted-proxy header
 	// parsing (X-Forwarded-For is client-controlled unless a trusted proxy
@@ -94,24 +97,43 @@ func New(p *proxy.Proxy, keys *auth.KeyStore, st *store.Store, cfgPath, adminPas
 	// hook is only attached when some provider maps to a quota source —
 	// no source, no exhaustion, plain routing. p may be nil in tests that
 	// exercise admin handlers without a proxy.
+	var ssoCfg *config.SSOConfig
+	syncAdminPass := true
 	if p != nil {
-		for _, pv := range p.Reg.Config().Providers {
-			if quotaSource(pv.BaseURL) != "" {
-				p.QuotaExhausted = quotaExhausted
-				break
+		if p.Reg != nil {
+			if cfg := p.Reg.Config(); cfg != nil {
+				ssoCfg = cfg.SSO
+				syncAdminPass = cfg.AdminPassword == adminPass
+			}
+			// prefixed wildcard providers (openrouter "or/...") advertise and
+			// resolve from the warm upstream catalog — cache-hit only, the models
+			// path must never fetch upstream (see Registry.WildcardCatalog).
+			p.Reg.WildcardCatalog = wildcardCatalogIDs
+			for _, pv := range p.Reg.Config().Providers {
+				if quotaSource(pv.BaseURL) != "" {
+					p.QuotaExhausted = quotaExhausted
+					break
+				}
 			}
 		}
-		// prefixed wildcard providers (openrouter "or/...") advertise and
-		// resolve from the warm upstream catalog — cache-hit only, the models
-		// path must never fetch upstream (see Registry.WildcardCatalog).
-		p.Reg.WildcardCatalog = wildcardCatalogIDs
 	}
 	return &Server{
 		Proxy: p, Keys: keys, Store: st,
 		ConfigPath: cfgPath, Version: version,
-		adminPass: adminPass, sessions: map[string]time.Time{},
+		adminPass: adminPass, syncAdminPass: syncAdminPass,
+		sessions:   map[string]store.AdminSession{},
+		sso:        newSSOManager(ssoCfg),
 		loginFails: map[string]int{}, loginBanTil: map[string]time.Time{},
 	}
+}
+
+// ConfigureSSO applies an updated SSO configuration without restarting.
+func (s *Server) ConfigureSSO(cfg *config.SSOConfig) {
+	if s.sso == nil {
+		s.sso = newSSOManager(cfg)
+		return
+	}
+	s.sso.Configure(cfg)
 }
 
 // countTokensPath is exempt from the budget gate: an agent over budget must
@@ -142,7 +164,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
 	})
+	mux.HandleFunc("GET /admin/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("GET /admin/auth/login", s.handleSSOLogin)
+	mux.HandleFunc("GET /admin/auth/callback", s.handleSSOCallback)
 	mux.HandleFunc("POST /admin/api/login", s.handleLogin)
+	mux.HandleFunc("POST /admin/api/logout", s.handleLogout)
 	mux.HandleFunc("/admin/api/", s.wrapAdmin(s.handleAdmin))
 	mux.HandleFunc("/", s.handleStatic)
 	return mux
@@ -483,7 +509,131 @@ const (
 	loginRetryAfter = 1800 // seconds, mirrors loginBanWindow
 )
 
+func sessionTokenHash(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:])
+}
+
+func (s *Server) getAdminPass() string {
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	return s.adminPass
+}
+
+func (s *Server) hasAdminPass() bool {
+	return s.getAdminPass() != ""
+}
+
+func (s *Server) revokeSessionsByType(authType string) {
+	s.adminMu.Lock()
+	for h, sess := range s.sessions {
+		if sess.AuthType == authType {
+			delete(s.sessions, h)
+		}
+	}
+	s.adminMu.Unlock()
+	if s.Store != nil {
+		_ = s.Store.DeleteAdminSessionsByType(authType)
+	}
+}
+
+func (s *Server) pruneMemorySessions(now time.Time) {
+	s.adminMu.Lock()
+	for h, sess := range s.sessions {
+		if !now.Before(sess.ExpiresAt) {
+			delete(s.sessions, h)
+		}
+	}
+	s.adminMu.Unlock()
+}
+
+func (s *Server) checkSameOrigin(r *http.Request) bool {
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		var cfg *config.SSOConfig
+		if s.sso != nil {
+			cfg = s.sso.config()
+		}
+		if r.Host != "" && strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+		if cfg != nil && cfg.TrustProxy {
+			if xfh := firstHeaderToken(r.Header.Get("X-Forwarded-Host")); xfh != "" && strings.EqualFold(u.Host, xfh) {
+				return true
+			}
+		}
+		if cfg != nil && cfg.RedirectURL != "" {
+			if ru, err := url.Parse(cfg.RedirectURL); err == nil && ru.Host != "" && strings.EqualFold(u.Host, ru.Host) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, sess store.AdminSession) error {
+	tok := make([]byte, 24)
+	if _, err := rand.Read(tok); err != nil {
+		return err
+	}
+	token := hex.EncodeToString(tok)
+	hash := sessionTokenHash(token)
+	sess.TokenHash = hash
+	now := time.Now()
+	if sess.ExpiresAt.IsZero() {
+		sess.ExpiresAt = now.Add(7 * 24 * time.Hour)
+	}
+	var prevHash string
+	if prev, err := r.Cookie("ar_admin"); err == nil && prev.Value != "" {
+		prevHash = sessionTokenHash(prev.Value)
+	}
+
+	s.adminMu.Lock()
+	if prevHash != "" {
+		delete(s.sessions, prevHash)
+	}
+	if len(s.sessions) > 256 {
+		for h, existing := range s.sessions {
+			if !now.Before(existing.ExpiresAt) {
+				delete(s.sessions, h)
+			}
+		}
+	}
+	s.sessions[hash] = sess
+	s.adminMu.Unlock()
+
+	if s.Store != nil {
+		if prevHash != "" {
+			_ = s.Store.DeleteAdminSession(prevHash)
+		}
+		if err := s.Store.SaveAdminSession(sess); err != nil {
+			fmt.Printf("session persist failed: %v\n", err)
+		}
+	}
+	var ssoCfg *config.SSOConfig
+	if s.sso != nil {
+		ssoCfg = s.sso.config()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: "ar_admin", Value: token, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600,
+		Secure: isRequestHTTPS(r, ssoCfg),
+	})
+	return nil
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.passwordLoginDisabled() {
+		http.Error(w, "password login is disabled", 403)
+		return
+	}
 	// host part of RemoteAddr only — no trusted-proxy header parsing
 	// (X-Forwarded-For is client-controlled unless a trusted proxy rewrites it).
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -498,6 +648,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many failed login attempts", 429)
 		return
 	}
+	adminPass := s.adminPass
 	s.adminMu.Unlock()
 
 	var req struct {
@@ -507,7 +658,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", 400)
 		return
 	}
-	if s.adminPass == "" || subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.adminPass)) != 1 {
+	if adminPass == "" || subtle.ConstantTimeCompare([]byte(req.Password), []byte(adminPass)) != 1 {
 		s.adminMu.Lock()
 		s.loginFails[ip]++
 		if s.loginFails[ip] >= loginMaxFails {
@@ -537,49 +688,84 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", 401)
 		return
 	}
-	tok := make([]byte, 24)
-	if _, err := rand.Read(tok); err != nil {
+	s.adminMu.Lock()
+	delete(s.loginFails, ip) // success resets the consecutive-failure counter
+	s.adminMu.Unlock()
+	if err := s.issueSession(w, r, store.AdminSession{AuthType: "password", Name: "admin"}); err != nil {
 		http.Error(w, "entropy failure", 500)
 		return
 	}
-	token := hex.EncodeToString(tok)
-	s.adminMu.Lock()
-	delete(s.loginFails, ip) // success resets the consecutive-failure counter
-	s.sessions[token] = time.Now().Add(7 * 24 * time.Hour)
-	s.adminMu.Unlock()
-	http.SetCookie(w, &http.Cookie{
-		Name: "ar_admin", Value: token, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600,
-	})
 	w.Write([]byte(`{"ok":true}`))
 }
 
-func (s *Server) adminAuthed(r *http.Request) bool {
+func (s *Server) sessionAllowed(sess store.AdminSession) bool {
+	switch sess.AuthType {
+	case "oidc":
+		return s.sso != nil && s.sso.enabled()
+	case "password":
+		return !s.passwordLoginDisabled() && s.hasAdminPass()
+	default:
+		return true
+	}
+}
+
+func (s *Server) currentSession(r *http.Request) (store.AdminSession, bool) {
 	// AR_ALLOW_ANON_ADMIN=1: demo/screenshot mode — dashboard open without login.
 	// Never enable on a routed interface.
 	if os.Getenv("AR_ALLOW_ANON_ADMIN") == "1" {
-		return true
+		return store.AdminSession{AuthType: "anon", Name: "anon"}, true
 	}
-	if c, err := r.Cookie("ar_admin"); err == nil {
+	if c, err := r.Cookie("ar_admin"); err == nil && c.Value != "" {
+		hash := sessionTokenHash(c.Value)
 		s.adminMu.Lock()
-		exp, ok := s.sessions[c.Value]
-		if ok && !time.Now().Before(exp) {
-			delete(s.sessions, c.Value)
+		sess, ok := s.sessions[hash]
+		if ok && !time.Now().Before(sess.ExpiresAt) {
+			delete(s.sessions, hash)
 			ok = false
 		}
 		s.adminMu.Unlock()
 		if ok {
-			return true
+			if !s.sessionAllowed(sess) {
+				return store.AdminSession{}, false
+			}
+			return sess, true
+		}
+		if s.Store != nil {
+			if loaded, found, err := s.Store.LoadAdminSession(hash); err == nil && found {
+				if !s.sessionAllowed(loaded) {
+					return store.AdminSession{}, false
+				}
+				s.adminMu.Lock()
+				s.sessions[hash] = loaded
+				s.adminMu.Unlock()
+				return loaded, true
+			}
 		}
 	}
-	_, pw, ok := r.BasicAuth()
-	return ok && s.adminPass != "" && subtle.ConstantTimeCompare([]byte(pw), []byte(s.adminPass)) == 1
+	if !s.passwordLoginDisabled() {
+		adminPass := s.getAdminPass()
+		if _, pw, ok := r.BasicAuth(); ok && adminPass != "" && subtle.ConstantTimeCompare([]byte(pw), []byte(adminPass)) == 1 {
+			return store.AdminSession{AuthType: "basic", Name: "admin"}, true
+		}
+	}
+	return store.AdminSession{}, false
+}
+
+func (s *Server) adminAuthed(r *http.Request) bool {
+	_, ok := s.currentSession(r)
+	return ok
 }
 
 func (s *Server) wrapAdmin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.adminAuthed(r) {
+		sess, ok := s.currentSession(r)
+		if !ok {
 			http.Error(w, "unauthorized", 401)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions &&
+			(sess.AuthType == "password" || sess.AuthType == "oidc") && !s.checkSameOrigin(r) {
+			http.Error(w, "forbidden (origin mismatch)", 403)
 			return
 		}
 		h(w, r)
@@ -1288,8 +1474,14 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(map[string]any{
 			"listen": cfg.Listen, "db_path": cfg.DBPath,
 			"retention_days": cfg.RetentionDays,
+			"routing":        cfg.Routing,
+			"sso":            s.redactedSSO(r),
 			"providers":      provs, "routes": cfg.Routes,
 		})
+	case path == "sso" && r.Method == "PUT":
+		s.handleSSOSave(w, r)
+	case path == "sso/test" && r.Method == "POST":
+		s.handleSSOTest(w, r)
 	case path == "retention" && r.Method == "PUT":
 		// request-history retention: {"days": N}; 0 = keep forever
 		var in struct {
@@ -1429,6 +1621,8 @@ func (s *Server) mutate(w http.ResponseWriter, fn func(*config.Config) error) bo
 		http.Error(w, "started without a config file; edits disabled", 400)
 		return false
 	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	cfg, err := config.Load(s.ConfigPath)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
@@ -1446,7 +1640,7 @@ func (s *Server) mutate(w http.ResponseWriter, fn func(*config.Config) error) bo
 		http.Error(w, err.Error(), 500)
 		return false
 	}
-	s.Reload()
+	s.reloadLocked()
 	return true
 }
 
@@ -1654,16 +1848,40 @@ func (s *Server) serveLive(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Reload re-reads the config file and hot-swaps registry + keys.
+// Reload re-reads the config file and hot-swaps registry + keys + SSO.
 func (s *Server) Reload() {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	s.reloadLocked()
+}
+
+func (s *Server) reloadLocked() {
 	cfg, err := config.Load(s.ConfigPath)
 	if err != nil {
 		fmt.Printf("reload failed: %v\n", err)
 		return
 	}
-	s.Proxy.Reg.Reload(cfg)
-	s.Keys.Replace(cfg.Keys)
-	s.Proxy.Pool.RegisterConfig(cfg)
+	if s.Proxy != nil {
+		if s.Proxy.Reg != nil {
+			s.Proxy.Reg.Reload(cfg)
+		}
+		if s.Proxy.Pool != nil {
+			s.Proxy.Pool.RegisterConfig(cfg)
+		}
+	}
+	if s.Keys != nil {
+		s.Keys.Replace(cfg.Keys)
+	}
+	if s.syncAdminPass {
+		s.adminMu.Lock()
+		oldPass := s.adminPass
+		s.adminPass = cfg.AdminPassword
+		s.adminMu.Unlock()
+		if oldPass != cfg.AdminPassword {
+			s.revokeSessionsByType("password")
+		}
+	}
+	s.ConfigureSSO(cfg.SSO)
 	fmt.Printf("config reloaded (%d providers, %d keys)\n", len(cfg.Providers), len(cfg.Keys))
 }
 

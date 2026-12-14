@@ -4,6 +4,23 @@ db_path: "yardmaster.db"
 # retention_days: 7          # prune requests older than N days (hourly); 0/absent = keep forever
 admin_password: "change-me"        # dashboard + admin API
 
+# Optional OpenID Connect (OIDC) SSO for the admin dashboard (Pocket ID,
+# Authentik, Keycloak, etc.). Editable in the Settings tab too.
+# sso:
+#   enabled: true
+#   provider_name: "Pocket ID"
+#   issuer_url: "https://id.example.com"
+#   client_id: "your-client-id"
+#   # client_secret: "..."             # optional for Pocket ID public PKCE clients; or set YARDMASTER_SSO_CLIENT_SECRET
+#   # redirect_url: "https://ym.example.com/admin/auth/callback"  # optional; auto-detected from request host
+#   # trust_proxy: false               # set true (or set redirect_url explicitly) when behind a reverse proxy terminating TLS
+#   # allowed_emails: ["you@example.com"]  # requires verified email (email_verified: true)
+#   # allowed_groups: ["admins"]
+#   # groups_claim: "groups"
+#   # auto_redirect: false
+#   # disable_password_login: false
+#   # logout_url: "https://id.example.com/logout"
+
 providers:
   # --- DeepSeek (models: deepseek-flash = V4.1-Flash, deepseek-v4-pro) ---
   # 1M context / 384K max output; vision on flash only. Context caching is

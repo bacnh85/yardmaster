@@ -103,6 +103,17 @@ var schema = []string{
 		until INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (provider, key)
 	)`,
+	// admin dashboard sessions (password + OIDC) keyed by SHA-256 token hash
+	// so restarts/deploys do not force re-login.
+	`CREATE TABLE IF NOT EXISTS admin_sessions (
+		token_hash TEXT PRIMARY KEY,
+		auth_type TEXT NOT NULL DEFAULT 'password',
+		subject TEXT NOT NULL DEFAULT '',
+		email TEXT NOT NULL DEFAULT '',
+		name TEXT NOT NULL DEFAULT '',
+		expires_at INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_admin_sessions_exp ON admin_sessions(expires_at)`,
 }
 
 // ensureQueueMsCol adds requests.queue_ms to databases created before the
@@ -729,5 +740,80 @@ func (s *Store) RenameKey(oldName, newName string) error {
 		return nil
 	}
 	_, err := s.db.Exec(`UPDATE requests SET key_name = ? WHERE key_name = ?`, newName, oldName)
+	return err
+}
+
+// AdminSession is a persisted admin dashboard session keyed by SHA-256(token).
+type AdminSession struct {
+	TokenHash string
+	AuthType  string // "password" | "oidc"
+	Subject   string
+	Email     string
+	Name      string
+	ExpiresAt time.Time
+}
+
+// SaveAdminSession upserts an admin session keyed by its token hash.
+func (s *Store) SaveAdminSession(sess AdminSession) error {
+	if s == nil || s.db == nil || sess.TokenHash == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO admin_sessions
+		(token_hash, auth_type, subject, email, name, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		sess.TokenHash, sess.AuthType, sess.Subject, sess.Email, sess.Name, sess.ExpiresAt.Unix())
+	return err
+}
+
+// LoadAdminSession fetches a live admin session by token hash. Expired sessions
+// are evicted from the DB and reported as absent.
+func (s *Store) LoadAdminSession(tokenHash string) (AdminSession, bool, error) {
+	if s == nil || s.db == nil || tokenHash == "" {
+		return AdminSession{}, false, nil
+	}
+	var out AdminSession
+	var expUnix int64
+	err := s.db.QueryRow(`SELECT token_hash, auth_type, subject, email, name, expires_at
+		FROM admin_sessions WHERE token_hash = ?`, tokenHash).
+		Scan(&out.TokenHash, &out.AuthType, &out.Subject, &out.Email, &out.Name, &expUnix)
+	if err == sql.ErrNoRows {
+		return AdminSession{}, false, nil
+	}
+	if err != nil {
+		return AdminSession{}, false, err
+	}
+	out.ExpiresAt = time.Unix(expUnix, 0)
+	if !time.Now().Before(out.ExpiresAt) {
+		_, _ = s.db.Exec(`DELETE FROM admin_sessions WHERE token_hash = ?`, tokenHash)
+		return AdminSession{}, false, nil
+	}
+	return out, true, nil
+}
+
+// DeleteAdminSession removes one admin session (on logout).
+func (s *Store) DeleteAdminSession(tokenHash string) error {
+	if s == nil || s.db == nil || tokenHash == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM admin_sessions WHERE token_hash = ?`, tokenHash)
+	return err
+}
+
+// DeleteAdminSessionsByType removes all admin sessions for a given auth_type
+// (e.g. "password" or "oidc") on password rotation or SSO policy change.
+func (s *Store) DeleteAdminSessionsByType(authType string) error {
+	if s == nil || s.db == nil || authType == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM admin_sessions WHERE auth_type = ?`, authType)
+	return err
+}
+
+// PruneAdminSessions deletes all expired admin sessions as of now.
+func (s *Store) PruneAdminSessions(now time.Time) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM admin_sessions WHERE expires_at <= ?`, now.Unix())
 	return err
 }

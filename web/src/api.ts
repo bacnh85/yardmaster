@@ -24,10 +24,70 @@ export async function login(password: string) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ password }),
   });
-  return j(r);
+  if (r.status === 429) throw new Error("too many failed login attempts — try again later");
+  if (r.status === 403) throw new Error("password login is disabled");
+  if (r.status === 401) throw new Error("wrong password");
+  if (!r.ok) throw new Error((await r.text()) || `http ${r.status}`);
+  return r.json();
 }
 
 export const get = (path: string) => fetch(`/admin/api/${path}`).then(j);
+
+export interface AuthUser {
+  name: string;
+  email: string;
+}
+
+export interface AuthStatus {
+  authenticated: boolean;
+  auth_type?: string;
+  user?: AuthUser;
+  password_enabled: boolean;
+  sso_enabled: boolean;
+  sso_provider_name: string;
+  sso_auto_redirect: boolean;
+}
+
+export interface SSOConfigView {
+  enabled: boolean;
+  provider_name: string;
+  issuer_url: string;
+  client_id: string;
+  has_client_secret: boolean;
+  client_secret_from_env: boolean;
+  redirect_url: string;
+  callback_url: string;
+  scopes: string[];
+  allowed_emails: string[];
+  allowed_groups: string[];
+  groups_claim: string;
+  disable_password_login: boolean;
+  auto_redirect: boolean;
+  trust_proxy: boolean;
+  logout_url: string;
+}
+
+export interface SSODiscoveryResult {
+  ok: boolean;
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_uri: string;
+  userinfo_endpoint?: string;
+  end_session_endpoint?: string;
+}
+
+export async function authStatus(): Promise<AuthStatus> {
+  const r = await fetch("/admin/auth/status");
+  if (!r.ok) throw new Error((await r.text()) || `http ${r.status}`);
+  return r.json();
+}
+
+export async function logout(): Promise<{ ok: boolean; logout_url?: string }> {
+  const r = await fetch("/admin/api/logout", { method: "POST" });
+  if (!r.ok) throw new Error((await r.text()) || `http ${r.status}`);
+  return r.json();
+}
 
 export interface Summary {
   requests: number; errors: number; tok_in: number; tok_out: number;

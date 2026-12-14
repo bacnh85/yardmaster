@@ -87,7 +87,12 @@ button, tr.clickable td, input, select, textarea {
 .nav-item:hover { background: var(--surface2); color: var(--ink); }
 .nav-item[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .nav-item[aria-current="page"] svg { opacity: 1; }
-.side-foot { margin-top: auto; display: flex; align-items: center; justify-content: space-between; padding: 12px 8px 0; }
+.side-bottom { margin-top: auto; display: grid; gap: 6px; padding-top: 12px; }
+.side-user {
+  padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--muted);
+}
+.side-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 8px; }
 .side-foot .ver { padding: 0; }
 @media (max-width: 800px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
@@ -101,7 +106,9 @@ button, tr.clickable td, input, select, textarea {
   .nav-group-wrap { display: contents; }
   .nav-item { width: auto; }
   .nav-item span { display: none; } /* icons only on mobile */
-  .side-foot { margin: 0 0 0 auto; padding: 4px 8px; }
+  .side-bottom { margin: 0 0 0 auto; padding: 0; }
+  .side-user { display: none; }
+  .side-foot { padding: 4px 8px; }
 }
 @media (max-width: 600px) {
   main { padding: 16px; }
@@ -407,6 +414,20 @@ th.sortable:focus-visible, tr.clickable:focus-visible {
 .login { max-width: 360px; margin: 96px auto; display: grid; gap: 12px; }
 .login input { width: 100%; padding: 8px 12px; }
 .login .error { color: var(--danger); font-size: 13px; }
+.login .login-info { color: var(--muted); font-size: 13px; }
+.login-divider {
+  display: flex; align-items: center; gap: 10px;
+  color: var(--faint); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em;
+}
+.login-divider::before, .login-divider::after {
+  content: ""; flex: 1; height: 1px; background: var(--line);
+}
+.sso-callback-row {
+  display: flex; align-items: center; gap: 8px;
+  background: var(--surface2); border-radius: var(--radius-sm); padding: 6px 10px;
+  font-size: 12px; overflow-x: auto;
+}
+.sso-callback-row code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* loading / feedback */
 .skeleton {

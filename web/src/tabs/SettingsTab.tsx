@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { get, put, RouteRow } from "../api";
+import { get, post, put, RouteRow, type SSOConfigView, type SSODiscoveryResult } from "../api";
+import { copyText } from "../clipboard";
 import { ErrorBanner, PageHead, Skeleton, toast } from "../components";
 import { IconX } from "../icons";
 
@@ -7,7 +8,47 @@ interface Cfg {
   listen: string; db_path: string; retention_days?: number;
   providers?: unknown[]; routes?: RouteRow[];
   routing?: { strategy?: string; rotation?: string };
+  sso?: SSOConfigView;
 }
+
+interface SSODraft {
+  enabled: boolean;
+  provider_name: string;
+  issuer_url: string;
+  client_id: string;
+  client_secret: string;
+  clear_client_secret: boolean;
+  redirect_url: string;
+  scopes: string;
+  allowed_emails: string;
+  allowed_groups: string;
+  groups_claim: string;
+  disable_password_login: boolean;
+  auto_redirect: boolean;
+  trust_proxy: boolean;
+  logout_url: string;
+}
+
+const ssoDraftOf = (s?: SSOConfigView): SSODraft => ({
+  enabled: Boolean(s?.enabled),
+  provider_name: s?.provider_name ?? "",
+  issuer_url: s?.issuer_url ?? "",
+  client_id: s?.client_id ?? "",
+  client_secret: "",
+  clear_client_secret: false,
+  redirect_url: s?.redirect_url ?? "",
+  scopes: (s?.scopes ?? []).join(", "),
+  allowed_emails: (s?.allowed_emails ?? []).join(", "),
+  allowed_groups: (s?.allowed_groups ?? []).join(", "),
+  groups_claim: s?.groups_claim ?? "",
+  disable_password_login: Boolean(s?.disable_password_login),
+  auto_redirect: Boolean(s?.auto_redirect),
+  trust_proxy: Boolean(s?.trust_proxy),
+  logout_url: s?.logout_url ?? "",
+});
+
+const splitCSV = (v: string): string[] =>
+  v.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
 
 interface RouteDraft {
   match: string; chain: string; strategy: string; weights: string;
@@ -37,6 +78,10 @@ export function SettingsTab() {
   const [gStrategy, setGStrategy] = useState("");
   const [gRotation, setGRotation] = useState("");
   const [retention, setRetention] = useState(0);
+  const [sso, setSso] = useState<SSODraft>(() => ssoDraftOf());
+  const [ssoTestRes, setSsoTestRes] = useState<SSODiscoveryResult | null>(null);
+  const [ssoTestErr, setSsoTestErr] = useState("");
+  const [ssoTesting, setSsoTesting] = useState(false);
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
@@ -47,6 +92,7 @@ export function SettingsTab() {
     setGStrategy(c.routing?.strategy === "weighted-rr" ? "weighted-rr" : "");
     setGRotation(c.routing?.rotation === "round_robin" ? "round_robin" : "");
     setRetention(c.retention_days ?? 0);
+    setSso(ssoDraftOf(c.sso));
     setErr("");
   }).catch((e: unknown) => setErr(String(e instanceof Error ? e.message : e)));
   useEffect(() => { load(); }, []);
@@ -89,6 +135,52 @@ export function SettingsTab() {
     } finally { setBusy(false); }
   };
 
+  const patchSso = (patch: Partial<SSODraft>) => setSso((prev) => ({ ...prev, ...patch }));
+
+  const testSsoDiscovery = async () => {
+    setSsoTesting(true);
+    setSsoTestErr("");
+    setSsoTestRes(null);
+    try {
+      const res = await post("sso/test", { issuer_url: sso.issuer_url }) as SSODiscoveryResult;
+      setSsoTestRes(res);
+    } catch (e) {
+      setSsoTestErr(String(e instanceof Error ? e.message : e));
+    } finally {
+      setSsoTesting(false);
+    }
+  };
+
+  const saveSso = async () => {
+    setBusy(true);
+    try {
+      const payload: Record<string, unknown> = {
+        enabled: sso.enabled,
+        provider_name: sso.provider_name.trim(),
+        issuer_url: sso.issuer_url.trim(),
+        client_id: sso.client_id.trim(),
+        clear_client_secret: sso.clear_client_secret,
+        redirect_url: sso.redirect_url.trim(),
+        scopes: splitCSV(sso.scopes),
+        allowed_emails: splitCSV(sso.allowed_emails),
+        allowed_groups: splitCSV(sso.allowed_groups),
+        groups_claim: sso.groups_claim.trim(),
+        disable_password_login: sso.enabled && sso.disable_password_login,
+        auto_redirect: sso.enabled && sso.auto_redirect,
+        trust_proxy: sso.trust_proxy,
+        logout_url: sso.logout_url.trim(),
+      };
+      if (sso.client_secret !== "") {
+        payload.client_secret = sso.client_secret;
+      }
+      await put("sso", payload);
+      toast("SSO settings saved");
+      await load();
+    } catch (e) {
+      toast(String(e instanceof Error ? e.message : e), "err");
+    } finally { setBusy(false); }
+  };
+
   const saveRoutes = async () => {
     if (!routes) return;
     setBusy(true);
@@ -109,6 +201,16 @@ export function SettingsTab() {
   const routingDirty = () =>
     (cfg?.routing?.strategy ?? "") !== gStrategy || (cfg?.routing?.rotation ?? "") !== gRotation;
   const retentionDirty = () => (cfg?.retention_days ?? 0) !== retention;
+  const ssoDirty = () => {
+    if (!cfg) return false;
+    return JSON.stringify(ssoDraftOf(cfg.sso)) !== JSON.stringify(sso);
+  };
+  const callbackHint = sso.redirect_url.trim() || cfg?.sso?.callback_url || `${location.origin}/admin/auth/callback`;
+  const secretPlaceholder = cfg?.sso?.client_secret_from_env
+    ? "set via YARDMASTER_SSO_CLIENT_SECRET"
+    : cfg?.sso?.has_client_secret
+      ? "saved (leave blank to keep)"
+      : "optional for public PKCE clients";
   // a route's weights matter when it opts into weighted-rr itself or inherits it globally
   const effWeighted = (r: RouteDraft) => r.strategy === "weighted-rr" || (r.strategy === "" && gStrategy === "weighted-rr");
 
@@ -172,6 +274,149 @@ export function SettingsTab() {
             <div className="row" style={{ marginTop: 10 }}>
               <button className="btn primary" onClick={saveRetention} disabled={busy || !retentionDirty()}>
                 {busy ? "saving…" : "Save request history"}
+              </button>
+            </div>
+          </div>
+
+          <div className="card" style={{ marginBottom: 16 }}>
+            <h3>Single Sign-On (OIDC)</h3>
+            <div className="faint" style={{ marginBottom: 8 }}>
+              authenticate dashboard admins via Pocket ID or any OpenID Connect provider. API keys (<span className="mono">/v1/*</span>) are unaffected.
+            </div>
+            <div className="row wrap" style={{ marginBottom: 12, gap: 16 }}>
+              <label className="checkbox">
+                <input id="sso-enabled" type="checkbox" checked={sso.enabled}
+                  onChange={(e) => patchSso({
+                    enabled: e.target.checked,
+                    ...(e.target.checked ? {} : { disable_password_login: false, auto_redirect: false }),
+                  })} />
+                <span>Enable OIDC SSO</span>
+              </label>
+              <label className="checkbox">
+                <input id="sso-auto-redirect" type="checkbox" checked={sso.auto_redirect}
+                  disabled={!sso.enabled}
+                  onChange={(e) => patchSso({ auto_redirect: e.target.checked })} />
+                <span>Auto-redirect to SSO</span>
+              </label>
+              <label className="checkbox">
+                <input id="sso-disable-pw" type="checkbox" checked={sso.disable_password_login}
+                  disabled={!sso.enabled}
+                  onChange={(e) => patchSso({ disable_password_login: e.target.checked })} />
+                <span>Disable password login</span>
+              </label>
+              <label className="checkbox">
+                <input id="sso-trust-proxy" type="checkbox" checked={sso.trust_proxy}
+                  onChange={(e) => patchSso({ trust_proxy: e.target.checked })} />
+                <span>Trust reverse proxy headers</span>
+              </label>
+            </div>
+            {sso.disable_password_login && (
+              <div className="field-hint" style={{ color: "var(--warn)", marginBottom: 10 }}>
+                Test SSO sign-in in a private window before enabling this. You can recover anytime by setting{" "}
+                <span className="mono">disable_password_login: false</span> in <span className="mono">config.yaml</span> and reloading.
+              </div>
+            )}
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="sso-provider">provider name</label>
+                <input id="sso-provider" value={sso.provider_name} placeholder="Pocket ID"
+                  onChange={(e) => patchSso({ provider_name: e.target.value })} />
+                <div className="field-hint">shown on the login button (e.g. Pocket ID, Authentik)</div>
+              </div>
+              <div className="field">
+                <label htmlFor="sso-issuer">issuer URL</label>
+                <div className="row" style={{ gap: 6 }}>
+                  <input id="sso-issuer" className="mono" style={{ flex: 1 }} value={sso.issuer_url}
+                    placeholder="https://id.example.com"
+                    onChange={(e) => {
+                      setSsoTestRes(null);
+                      setSsoTestErr("");
+                      patchSso({ issuer_url: e.target.value });
+                    }} />
+                  <button className="btn" type="button" disabled={ssoTesting || !sso.issuer_url.trim()}
+                    onClick={testSsoDiscovery}>
+                    {ssoTesting ? "testing…" : "Test discovery"}
+                  </button>
+                </div>
+                {ssoTestRes && (
+                  <div className="field-hint" style={{ color: "var(--ok)" }}>
+                    discovered {ssoTestRes.issuer} (auth: {ssoTestRes.authorization_endpoint})
+                  </div>
+                )}
+                {ssoTestErr && <div className="field-err">{ssoTestErr}</div>}
+              </div>
+              <div className="field">
+                <label htmlFor="sso-client-id">client ID</label>
+                <input id="sso-client-id" className="mono" value={sso.client_id} placeholder="pocket-id-client-id"
+                  onChange={(e) => patchSso({ client_id: e.target.value })} />
+              </div>
+              <div className="field">
+                <label htmlFor="sso-client-secret">client secret</label>
+                <input id="sso-client-secret" type="password" className="mono" value={sso.client_secret}
+                  placeholder={secretPlaceholder}
+                  onChange={(e) => patchSso({ client_secret: e.target.value, clear_client_secret: false })} />
+                {cfg.sso?.client_secret_from_env && (
+                  <div className="field-hint">
+                    currently loaded from <span className="mono">YARDMASTER_SSO_CLIENT_SECRET</span>; entering a secret here overrides it in <span className="mono">config.yaml</span>.
+                  </div>
+                )}
+                {cfg.sso?.has_client_secret && !cfg.sso.client_secret_from_env && (
+                  <label className="checkbox" style={{ marginTop: 4, fontSize: 12 }}>
+                    <input type="checkbox" checked={sso.clear_client_secret}
+                      onChange={(e) => patchSso({ clear_client_secret: e.target.checked, ...(e.target.checked ? { client_secret: "" } : {}) })} />
+                    <span>Clear saved client secret (switch to public PKCE client)</span>
+                  </label>
+                )}
+              </div>
+              <div className="field">
+                <label htmlFor="sso-redirect-url">redirect URL override</label>
+                <input id="sso-redirect-url" className="mono" value={sso.redirect_url}
+                  placeholder="auto-detected from request host"
+                  onChange={(e) => patchSso({ redirect_url: e.target.value })} />
+                <div className="sso-callback-row" style={{ marginTop: 4 }}>
+                  <span className="faint">Callback URL:</span>
+                  <code className="mono">{callbackHint}</code>
+                  <button className="btn" type="button" style={{ padding: "2px 8px", fontSize: 12 }}
+                    onClick={() => copyText(callbackHint).then(() => toast("callback URL copied")).catch(() => {})}>
+                    Copy
+                  </button>
+                </div>
+              </div>
+              <div className="field">
+                <label htmlFor="sso-logout-url">logout URL (optional)</label>
+                <input id="sso-logout-url" className="mono" value={sso.logout_url}
+                  placeholder="https://id.example.com/logout"
+                  onChange={(e) => patchSso({ logout_url: e.target.value })} />
+                <div className="field-hint">optional IdP end-session URL to redirect to on Sign out</div>
+              </div>
+              <div className="field">
+                <label htmlFor="sso-allowed-emails">allowed emails</label>
+                <input id="sso-allowed-emails" className="mono" value={sso.allowed_emails}
+                  placeholder="alice@example.com, bob@example.com"
+                  onChange={(e) => patchSso({ allowed_emails: e.target.value })} />
+                <div className="field-hint">comma-separated; leave both emails and groups empty to allow all IdP-permitted users</div>
+              </div>
+              <div className="field">
+                <label htmlFor="sso-allowed-groups">allowed groups</label>
+                <input id="sso-allowed-groups" className="mono" value={sso.allowed_groups}
+                  placeholder="admins, infra"
+                  onChange={(e) => patchSso({ allowed_groups: e.target.value })} />
+                <div className="field-hint">matches the groups claim below (OR with allowed emails)</div>
+              </div>
+              <div className="field">
+                <label htmlFor="sso-groups-claim">groups claim</label>
+                <input id="sso-groups-claim" className="mono" value={sso.groups_claim} placeholder="groups"
+                  onChange={(e) => patchSso({ groups_claim: e.target.value })} />
+              </div>
+              <div className="field">
+                <label htmlFor="sso-scopes">scopes</label>
+                <input id="sso-scopes" className="mono" value={sso.scopes} placeholder="openid, email, profile"
+                  onChange={(e) => patchSso({ scopes: e.target.value })} />
+              </div>
+            </div>
+            <div className="row" style={{ marginTop: 10 }}>
+              <button className="btn primary" onClick={saveSso} disabled={busy || !ssoDirty()}>
+                {busy ? "saving…" : "Save SSO"}
               </button>
             </div>
           </div>
