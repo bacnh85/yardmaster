@@ -41,20 +41,28 @@ func NewLimiter(interval time.Duration, burst int) *Limiter {
 // PaceMatches reports whether the limiter's config equals interval+burst, so
 // callers can detect a config change and rebuild (hot reload / dashboard edit).
 func (l *Limiter) PaceMatches(interval time.Duration, burst int) bool {
+	if burst < 1 {
+		burst = 1
+	}
 	return l.interval == interval && l.burst == burst
 }
 
 // ---- inbound API keys ----
 
+type keyLimiter struct {
+	rpm int
+	lim *rate.Limiter
+}
+
 // KeyStore validates inbound agent keys and enforces per-key RPM.
 type KeyStore struct {
 	mu       sync.RWMutex
 	keys     map[string]*config.Key
-	limiters map[string]*rate.Limiter
+	limiters map[string]*keyLimiter
 }
 
 func NewKeyStore(keys []*config.Key) *KeyStore {
-	ks := &KeyStore{keys: map[string]*config.Key{}, limiters: map[string]*rate.Limiter{}}
+	ks := &KeyStore{keys: map[string]*config.Key{}, limiters: map[string]*keyLimiter{}}
 	ks.Replace(keys)
 	return ks
 }
@@ -65,6 +73,12 @@ func (ks *KeyStore) Replace(keys []*config.Key) {
 	ks.keys = map[string]*config.Key{}
 	for _, k := range keys {
 		ks.keys[k.Key] = k
+	}
+	for val, kl := range ks.limiters {
+		k, ok := ks.keys[val]
+		if !ok || k.RPM <= 0 || kl.rpm != k.RPM {
+			delete(ks.limiters, val)
+		}
 	}
 }
 
@@ -82,12 +96,15 @@ func (ks *KeyStore) Check(value string) (*config.Key, error) {
 		return nil, ErrUnknownKey
 	}
 	if k.RPM > 0 {
-		lim := ks.limiters[value]
-		if lim == nil {
-			lim = rate.NewLimiter(rate.Limit(float64(k.RPM)/60.0), k.RPM)
-			ks.limiters[value] = lim
+		kl := ks.limiters[value]
+		if kl == nil || kl.rpm != k.RPM {
+			kl = &keyLimiter{
+				rpm: k.RPM,
+				lim: rate.NewLimiter(rate.Limit(float64(k.RPM)/60.0), k.RPM),
+			}
+			ks.limiters[value] = kl
 		}
-		if !lim.Allow() {
+		if !kl.lim.Allow() {
 			// key config still returned so the caller can name the RPM limit
 			// in the 429 body.
 			return k, ErrRateLimited

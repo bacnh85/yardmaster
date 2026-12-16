@@ -8,39 +8,52 @@ import { QuotaTable, isQuotaProvider, ellipsis } from "./QuotaTab";
 import { REGISTRY, RegistryProvider, RegistryEntry, entryFor, wireFamily, cmdPlan, planLadder, normPlan, CmdPlan, registryFor } from "../presets";
 
 interface ProviderForm {
-  name: string; wire: string; base_url: string; models: string; prefix: string;
+  name: string; wire: string; base_url: string; proxy_url: string; models: string; prefix: string;
   keys: string; session: string; rotation: string; subscription: string;
   dispatch_interval_ms: number;
   dispatch_burst: number;
+  headers_timeout_s: number;
+  skip_when_exhausted: boolean;
   adaptive_thinking: boolean; inject_cache_control: boolean;
   zcode_signing: boolean;
   start_plan: boolean;
-  extra_headers: string; body_overrides: string; // JSON text ("" = none)
+  extra_headers: string; body_overrides: string; body_overrides_mode: string; // JSON text ("" = none)
 }
 
 export const EMPTY_FORM: ProviderForm = {
-  name: "", wire: "openai", base_url: "", models: "", prefix: "", keys: "", session: "", rotation: "", subscription: "",
-  dispatch_interval_ms: 0, dispatch_burst: 0, adaptive_thinking: false, inject_cache_control: false,
-  zcode_signing: false, start_plan: false, extra_headers: "", body_overrides: "",
+  name: "", wire: "openai", base_url: "", proxy_url: "", models: "", prefix: "", keys: "", session: "", rotation: "", subscription: "",
+  dispatch_interval_ms: 0, dispatch_burst: 0, headers_timeout_s: 0, skip_when_exhausted: false,
+  adaptive_thinking: false, inject_cache_control: false,
+  zcode_signing: false, start_plan: false, extra_headers: "", body_overrides: "", body_overrides_mode: "",
 };
 
 const urlValid = (s: string) => {
-  try { const u = new URL(s); return u.protocol === "http:" || u.protocol === "https:"; } catch { return false; }
+  try { const u = new URL(s); return (u.protocol === "http:" || u.protocol === "https:") && u.host !== ""; } catch { return false; }
+};
+
+const proxyUrlValid = (s: string) => {
+  try {
+    const u = new URL(s);
+    return (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "socks5:") && u.host !== "";
+  } catch { return false; }
 };
 
 const stateBadge = (state: string) =>
   state === "ok" ? "badge ok" : state === "cooldown" ? "badge warn" : state === "error" ? "badge danger" : "badge muted";
 
 export interface ProviderBody {
-  name: string; wire: string; base_url: string; models: string[]; prefix: string; session: string; rotation: string;
+  name: string; wire: string; base_url: string; proxy_url?: string; models: string[]; prefix: string; session: string; rotation: string;
   subscription?: string;
   keys?: string[];
   preset?: string; disabled?: boolean;
   dispatch_interval_ms: number; adaptive_thinking: boolean; inject_cache_control: boolean;
   dispatch_burst?: number;
+  headers_timeout_s?: number;
+  skip_when_exhausted?: boolean;
   zcode_signing: boolean;
   start_plan: boolean;
   extra_headers?: Record<string, string>; body_overrides?: Record<string, unknown>;
+  body_overrides_mode?: string;
 }
 
 /** JSON-text form fields → objects; blank = omitted (server keeps stored). */
@@ -52,23 +65,31 @@ export const parseJsonField = (s: string): Record<string, unknown> => {
 };
 
 /** Form → API payload. Pure so tests can pin the types the Go server expects. */
-export const providerBody = (form: ProviderForm): ProviderBody => ({
-  name: form.name.trim(), wire: form.wire, base_url: form.base_url.trim(),
-  models: form.models.split(",").map((s) => s.trim()).filter(Boolean),
-  prefix: form.prefix.trim().toLowerCase(),
-  session: form.session,
-  rotation: form.rotation,
-  subscription: form.subscription,
-  ...(form.keys.trim() ? { keys: form.keys.split("\n").map((s) => s.trim()).filter(Boolean) } : {}),
-  dispatch_interval_ms: Number(form.dispatch_interval_ms) || 0, // type=number inputs yield strings; Go rejects string→int
-  dispatch_burst: Number(form.dispatch_burst) || 0,
-  adaptive_thinking: form.adaptive_thinking,
-  inject_cache_control: form.inject_cache_control,
-  zcode_signing: form.zcode_signing,
-  start_plan: form.start_plan,
-  ...(Object.keys(parseJsonField(form.extra_headers)).length ? { extra_headers: parseJsonField(form.extra_headers) as Record<string, string> } : {}),
-  ...(Object.keys(parseJsonField(form.body_overrides)).length ? { body_overrides: parseJsonField(form.body_overrides) } : {}),
-});
+export const providerBody = (form: ProviderForm, opts?: { editing?: boolean }): ProviderBody => {
+  const xh = parseJsonField(form.extra_headers) as Record<string, string>;
+  const bo = parseJsonField(form.body_overrides);
+  return {
+    name: form.name.trim(), wire: form.wire, base_url: form.base_url.trim(),
+    proxy_url: form.proxy_url.trim(),
+    models: form.models.split(",").map((s) => s.trim()).filter(Boolean),
+    prefix: form.prefix.trim().toLowerCase(),
+    session: form.session,
+    rotation: form.rotation,
+    subscription: form.subscription,
+    ...(form.keys.trim() ? { keys: form.keys.split("\n").map((s) => s.trim()).filter(Boolean) } : {}),
+    dispatch_interval_ms: Number(form.dispatch_interval_ms) || 0, // type=number inputs yield strings; Go rejects string→int
+    dispatch_burst: Number(form.dispatch_burst) || 0,
+    headers_timeout_s: Number(form.headers_timeout_s) || 0,
+    skip_when_exhausted: form.skip_when_exhausted,
+    adaptive_thinking: form.adaptive_thinking,
+    inject_cache_control: form.inject_cache_control,
+    zcode_signing: form.zcode_signing,
+    start_plan: form.start_plan,
+    body_overrides_mode: form.body_overrides_mode,
+    ...(opts?.editing || Object.keys(xh).length > 0 ? { extra_headers: xh } : {}),
+    ...(opts?.editing || Object.keys(bo).length > 0 ? { body_overrides: bo } : {}),
+  };
+};
 
 /** Row → full PUT body for provider actions (model visibility, expose-all,
  *  rotation). Round-trips EVERY editable field — the server treats omitted
@@ -76,23 +97,27 @@ export const providerBody = (form: ProviderForm): ProviderBody => ({
  *  keeps intentional flips propagating and stale partials from diverging. */
 export const providerUpdateBody = (p: ProviderRow, models: string[]): ProviderBody => ({
   name: p.name, wire: p.wire, base_url: p.base_url, models,
+  ...(p.proxy_url !== undefined ? { proxy_url: p.proxy_url } : {}),
   prefix: p.prefix ?? "", session: p.session ?? "", rotation: p.rotation ?? "",
   subscription: p.subscription ?? "",
   preset: p.preset, disabled: p.disabled,
   dispatch_interval_ms: p.dispatch_interval_ms,
   dispatch_burst: p.dispatch_burst ?? 0,
+  ...(p.headers_timeout_s !== undefined ? { headers_timeout_s: p.headers_timeout_s } : {}),
+  ...(p.skip_when_exhausted !== undefined ? { skip_when_exhausted: p.skip_when_exhausted } : {}),
   adaptive_thinking: p.adaptive_thinking, inject_cache_control: p.inject_cache_control,
   zcode_signing: p.zcode_signing ?? false,
   start_plan: p.start_plan ?? false,
   ...(p.extra_headers ? { extra_headers: p.extra_headers } : {}),
   ...(p.body_overrides ? { body_overrides: p.body_overrides } : {}),
+  ...(p.body_overrides_mode !== undefined ? { body_overrides_mode: p.body_overrides_mode } : {}),
 });
 
 /** GET provider row → edit-form prefill (custom providers). Session round-trips:
  *  Go PUT treats omitted = keep, "" = clear — dropping it here would silently
  *  clear session:opencode on save. */
 export const rowToForm = (p: ProviderRow): ProviderForm => ({
-  name: p.name, wire: p.wire, base_url: p.base_url, models: p.models.join(", "),
+  name: p.name, wire: p.wire, base_url: p.base_url, proxy_url: p.proxy_url ?? "", models: p.models.join(", "),
   prefix: p.prefix ?? "",
   keys: "", // blank = keep existing keys (server keeps them when omitted)
   session: p.session ?? "",
@@ -100,11 +125,14 @@ export const rowToForm = (p: ProviderRow): ProviderForm => ({
   subscription: p.subscription ?? "",
   dispatch_interval_ms: p.dispatch_interval_ms,
   dispatch_burst: p.dispatch_burst ?? 0,
+  headers_timeout_s: p.headers_timeout_s ?? 0,
+  skip_when_exhausted: p.skip_when_exhausted ?? false,
   adaptive_thinking: p.adaptive_thinking, inject_cache_control: p.inject_cache_control,
   zcode_signing: p.zcode_signing ?? false,
   start_plan: p.start_plan ?? false,
   extra_headers: p.extra_headers ? JSON.stringify(p.extra_headers, null, 2) : "",
   body_overrides: p.body_overrides ? JSON.stringify(p.body_overrides, null, 2) : "",
+  body_overrides_mode: p.body_overrides_mode === "override" ? "override" : "",
 });
 
 /** Registry card state for one registry provider: which config providers implement it. */
@@ -350,13 +378,14 @@ function CustomProviders({ provs, reload, cooling }: { provs: ProviderRow[]; rel
   const set = (k: keyof ProviderForm) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
     setForm((f) => f && { ...f, [k]: e.target.type === "checkbox" ? (e.target as HTMLInputElement).checked : e.target.value });
   const urlBad = !!form && form.base_url.trim() !== "" && !urlValid(form.base_url.trim());
+  const proxyUrlBad = !!form && form.proxy_url.trim() !== "" && !proxyUrlValid(form.proxy_url.trim());
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form) return;
     setErr(""); setBusy(true);
-    const body = providerBody(form);
     try {
+      const body = providerBody(form, { editing: Boolean(editName) });
       if (editName) { await put(`providers/${encodeURIComponent(editName)}`, body); toast(`provider "${body.name}" saved`); }
       else { await post("providers", body); toast(`provider "${body.name}" added`); }
       setForm(null); reload();
@@ -426,12 +455,17 @@ function CustomProviders({ provs, reload, cooling }: { provs: ProviderRow[]; rel
               {urlBad && <div className="field-err">must be a valid http(s) URL</div>}
             </div>
             <div className="field full">
+              <label htmlFor="pf-proxy-url">outbound proxy URL (optional)</label>
+              <input id="pf-proxy-url" value={form.proxy_url} onChange={set("proxy_url")} placeholder="http://127.0.0.1:8888 or socks5://127.0.0.1:1080" aria-invalid={proxyUrlBad} />
+              {proxyUrlBad && <div className="field-err">must be a valid http(s) or socks5 URL</div>}
+            </div>
+            <div className="field full">
               <label htmlFor="pf-models">models (comma-separated, empty = any)</label>
               <input id="pf-models" value={form.models} onChange={set("models")} placeholder="model-a, model-b" />
             </div>
             <div className="field full">
               <label htmlFor="pf-keys">API keys, one per line {editName && <span className="muted">(leave blank to keep existing)</span>}</label>
-              <textarea id="pf-keys" rows={2} value={form.keys} onChange={set("keys")} placeholder="sk-…" />
+              <textarea id="pf-keys" rows={2} value={form.keys} autoComplete="off" spellCheck={false} onChange={set("keys")} placeholder="sk-…" />
             </div>
             <div className="field">
               <label htmlFor="pf-prefix">routing prefix (optional)</label>
@@ -443,6 +477,11 @@ function CustomProviders({ provs, reload, cooling }: { provs: ProviderRow[]; rel
               <input id="pf-dispatch" type="number" min={0} value={form.dispatch_interval_ms} onChange={set("dispatch_interval_ms")} />
               <div className="field-hint">burst: requests allowed to dispatch immediately before spacing applies</div>
               <input id="pf-burst" type="number" min={0} aria-label="dispatch burst" value={form.dispatch_burst} onChange={set("dispatch_burst")} />
+            </div>
+            <div className="field">
+              <label htmlFor="pf-headers-timeout">headers timeout (s, 0 = default 60s)</label>
+              <input id="pf-headers-timeout" type="number" min={0} value={form.headers_timeout_s} onChange={set("headers_timeout_s")} />
+              <label className="checkbox"><input type="checkbox" checked={form.skip_when_exhausted} onChange={set("skip_when_exhausted")} /> skip when quota exhausted</label>
             </div>
             <div className="field">
               <label>options</label>
@@ -462,13 +501,18 @@ function CustomProviders({ provs, reload, cooling }: { provs: ProviderRow[]; rel
                 <div className="field">
                   <label htmlFor="pf-bodyovr">body overrides (JSON, optional)</label>
                   <input id="pf-bodyovr" value={form.body_overrides} onChange={set("body_overrides")} placeholder='{"speed": "fast"}' />
+                  <label htmlFor="pf-bodyovr-mode" style={{ marginTop: 6 }}>body overrides mode</label>
+                  <select id="pf-bodyovr-mode" value={form.body_overrides_mode} onChange={set("body_overrides_mode")}>
+                    <option value="">fill (default — only when client omits key)</option>
+                    <option value="override">override (replace client-sent keys)</option>
+                  </select>
                 </div>
               </>
             )}
           </div>
           {err && <div className="form-error">{err}</div>}
           <div className="row" style={{ marginTop: 12 }}>
-            <button className="btn primary" type="submit" disabled={busy || urlBad}>{busy ? "saving…" : editName ? "Save changes" : "Add provider"}</button>
+            <button className="btn primary" type="submit" disabled={busy || urlBad || proxyUrlBad}>{busy ? "saving…" : editName ? "Save changes" : "Add provider"}</button>
             <button className="btn" type="button" onClick={() => setForm(null)}>Cancel</button>
           </div>
         </form>
@@ -555,7 +599,7 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
     status: "pending" | "denied" | "expired" | "failed";
   }>(null);
   const codexPoll = useRef(0);
-  useEffect(() => () => { codexPoll.current++; }, []); // unmount: kill in-flight polls
+  useEffect(() => () => { codexPoll.current++; zaiPoll.current++; }, []); // unmount: kill in-flight polls
   const codexLoginStart = async () => {
     const accountLabel = labelWithCode(r.code, label.trim()) || `${r.code} account`;
     const seq = ++codexPoll.current;
@@ -605,16 +649,21 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
   // ready → put the plan JWT straight into the key field (the provider's
   // credential IS the JWT). One row inside the add-connection form.
   const zaiLoginStart = async () => {
+    const seq = ++zaiPoll.current;
     setZaiLogin({ busy: true, err: "", flowId: "" });
     try {
       const res = (await post("zai/login", {})) as { flow_id: string; authorize_url: string };
+      if (seq !== zaiPoll.current) return;
+      if (!urlValid(res.authorize_url)) {
+        throw new Error("invalid authorize URL returned by server");
+      }
       window.open(res.authorize_url, "_blank", "noopener");
       setZaiLogin({ busy: false, err: "", flowId: res.flow_id });
-      const seq = ++zaiPoll.current;
       const poll = async () => {
         if (seq !== zaiPoll.current) return;
         try {
           const p = (await get(`zai/login/poll?flow_id=${encodeURIComponent(res.flow_id)}`)) as { status: string; jwt?: string; access_token?: string; error?: string };
+          if (seq !== zaiPoll.current) return;
           if (p.status === "ready" && p.jwt) {
             setKey(p.jwt);
             setZaiLogin(null);
@@ -626,6 +675,7 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
             return;
           }
         } catch {
+          if (seq !== zaiPoll.current) return;
           setZaiLogin({ busy: false, err: "login flow expired — retry", flowId: "" });
           return;
         }
@@ -633,6 +683,7 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
       };
       setTimeout(poll, 2000);
     } catch (e) {
+      if (seq !== zaiPoll.current) return;
       setZaiLogin({ busy: false, err: String(e), flowId: "" });
     }
   };
@@ -1065,7 +1116,19 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
       <div className="card">
         <div className="row spread baseline">
           <h3>Connections</h3>
-          <button className="btn primary sm" onClick={() => { setSubPlan(normPlan(r.id, group.find((p) => p.subscription)?.subscription || "")); setAdding((a) => !a); }}>{adding ? "close" : "+ add"}</button>
+          <button className="btn primary sm" onClick={() => {
+            setSubPlan(normPlan(r.id, group.find((p) => p.subscription)?.subscription || ""));
+            if (adding) {
+              codexPoll.current++;
+              zaiPoll.current++;
+              setKey("");
+              setZaiLogin(null);
+              setCodex(null);
+              setAdding(false);
+            } else {
+              setAdding(true);
+            }
+          }}>{adding ? "close" : "+ add"}</button>
         </div>
         {adding && r.authMode === "codex" && (
           <div className="form-grid" style={{ margin: "12px 0" }} role="group" aria-label="sign in with ChatGPT">
@@ -1123,7 +1186,7 @@ function ProviderDetail({ r, provs, error, loading, reload, onBack }: {
             </div>
             <div className="field full">
               <label htmlFor="conn-key">API key</label>
-              <input id="conn-key" type="password" value={key} required onChange={(e) => setKey(e.target.value)} placeholder="sk-…" />
+              <input id="conn-key" type="password" autoComplete="off" spellCheck={false} value={key} required onChange={(e) => setKey(e.target.value)} placeholder="sk-…" />
               {r.id === "zai-start" && (
                 <div style={{ marginTop: 6 }}>
                   <button type="button" className="btn sm" onClick={zaiLoginStart} disabled={zaiLogin?.busy}>

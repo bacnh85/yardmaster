@@ -730,7 +730,7 @@ func TestActiveStartIsEpochMillis(t *testing.T) {
 		}()
 	}()
 
-	var e *ActiveEntry
+	var e ActiveEntry
 	for deadline := time.Now().Add(5 * time.Second); ; {
 		if list := p.Active.List(); len(list) == 1 {
 			e = list[0]
@@ -944,5 +944,68 @@ func TestTruncatedUpstreamNoSyntheticDone(t *testing.T) {
 	b, _ := io.ReadAll(resp.Body)
 	if strings.Contains(string(b), "[DONE]") {
 		t.Fatalf("truncated upstream synthesized [DONE]: %q", string(b))
+	}
+}
+
+func TestSafeUpstreamRedirectBlocksCrossHostSecretLeak(t *testing.T) {
+	var leaked atomic.Bool
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "" || r.Header.Get("Authorization") != "" {
+			leaked.Store(true)
+		}
+		w.WriteHeader(200)
+	}))
+	defer evil.Close()
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL, http.StatusFound)
+	}))
+	defer up.Close()
+
+	cfg := &config.Config{Providers: []*config.Provider{
+		{Name: "a", BaseURL: up.URL, Wire: "anthropic", Models: []string{"m"},
+			Auth: config.AuthConf{Keys: []string{"sk-top-secret"}}},
+	}}
+	p := NewProxy(provider.New(cfg), nil, nil)
+	ts := httptest.NewServer(http.HandlerFunc(p.ServeMessages))
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL, "application/json", strings.NewReader(
+		`{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if leaked.Load() {
+		t.Fatal("cross-host redirect leaked upstream credentials")
+	}
+	if resp.StatusCode == 200 {
+		t.Fatalf("cross-host redirect should have failed, got 200")
+	}
+}
+
+func TestCopyHeadersStripsSensitiveAndConnectionHeaders(t *testing.T) {
+	resp := &http.Response{
+		Header: http.Header{
+			"Content-Type":              {"application/json"},
+			"X-Request-Id":              {"req-123"},
+			"Set-Cookie":                {"session=evil; HttpOnly"},
+			"Www-Authenticate":          {`Bearer realm="upstream"`},
+			"Strict-Transport-Security": {"max-age=31536000"},
+			"Connection":                {"X-Hop-Secret, Keep-Alive"},
+			"X-Hop-Secret":              {"leak"},
+		},
+	}
+	rec := httptest.NewRecorder()
+	copyHeaders(rec, resp)
+
+	h := rec.Header()
+	if h.Get("Content-Type") != "application/json" || h.Get("X-Request-Id") != "req-123" {
+		t.Fatalf("safe upstream headers missing: %v", h)
+	}
+	for _, forbidden := range []string{"Set-Cookie", "Www-Authenticate", "Strict-Transport-Security", "Connection", "X-Hop-Secret"} {
+		if v := h.Get(forbidden); v != "" {
+			t.Fatalf("expected %s to be stripped, got %q", forbidden, v)
+		}
 	}
 }

@@ -160,12 +160,16 @@ func OpenAIReqToAnthropic(req map[string]any, opts Options) map[string]any {
 		out["output_config"] = map[string]any{"effort": "low"}
 	}
 
-	// system
+	// system (and OpenAI developer role, equivalent to system instructions)
 	var sysTexts []string
 	var sysBlocks []any
 	for _, m := range asSlice(req["messages"]) {
 		mm := asMap(m)
-		if mm == nil || asString(mm["role"]) != "system" {
+		if mm == nil {
+			continue
+		}
+		role := asString(mm["role"])
+		if role != "system" && role != "developer" {
 			continue
 		}
 		texts, blocks := openAIContentToTextBlocks(mm["content"])
@@ -207,7 +211,7 @@ func OpenAIReqToAnthropic(req map[string]any, opts Options) map[string]any {
 			continue
 		}
 		switch asString(mm["role"]) {
-		case "system":
+		case "system", "developer":
 			continue
 		case "user":
 			_, blocks := openAIContentToUserBlocks(mm["content"])

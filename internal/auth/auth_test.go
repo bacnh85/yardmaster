@@ -98,3 +98,32 @@ func TestCheckUnknownKeyAndRPM(t *testing.T) {
 		t.Fatalf("rate-limited Check returned key %+v, want config with RPM 1", k)
 	}
 }
+
+func TestKeyStoreReplaceRebuildsAndPrunesLimiters(t *testing.T) {
+	ks := NewKeyStore([]*config.Key{
+		{Key: "ar-k1", Name: "k1", Allow: []string{"*"}, RPM: 1},
+		{Key: "ar-k2", Name: "k2", Allow: []string{"*"}, RPM: 1},
+	})
+	if _, err := ks.Check("ar-k1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.Check("ar-k2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.Check("ar-k1"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected RPM 1 limit on ar-k1, got %v", err)
+	}
+
+	// Replace: raise ar-k1 RPM to 5 (must rebuild limiter), remove ar-k2 (must prune).
+	ks.Replace([]*config.Key{
+		{Key: "ar-k1", Name: "k1", Allow: []string{"*"}, RPM: 5},
+	})
+	if _, ok := ks.limiters["ar-k2"]; ok {
+		t.Fatal("stale limiter for removed key ar-k2 was not pruned")
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := ks.Check("ar-k1"); err != nil {
+			t.Fatalf("call %d after RPM increase failed: %v", i+1, err)
+		}
+	}
+}

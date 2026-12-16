@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,7 +49,9 @@ type Server struct {
 	loginFails  map[string]int
 	loginBanTil map[string]time.Time
 
-	budgets budgetCache
+	budgets      budgetCache
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
 }
 
 // budgetCache is the per-key month-to-date spend cache behind the budget
@@ -77,17 +78,24 @@ type spendCacheEntry struct {
 // only on a TTL miss. A store error bypasses the cache and reads as
 // unlimited — a DB hiccup must not 429 every key on the box.
 func (s *Server) monthSpendCached(name string, sinceUnixMS int64) (float64, error) {
-	if s.budgets.spend == nil {
-		s.budgets.spend = map[string]spendCacheEntry{}
-	}
+	s.budgets.mu.Lock()
 	if e, ok := s.budgets.spend[name]; ok && time.Since(e.checkedAt) < budgetCacheTTL {
+		s.budgets.mu.Unlock()
 		return e.spend, nil
 	}
+	s.budgets.mu.Unlock()
+
 	spend, err := s.Store.MonthSpend(name, sinceUnixMS)
 	if err != nil {
 		return 0, err
 	}
+
+	s.budgets.mu.Lock()
+	if s.budgets.spend == nil {
+		s.budgets.spend = map[string]spendCacheEntry{}
+	}
 	s.budgets.spend[name] = spendCacheEntry{spend: spend, checkedAt: time.Now()}
+	s.budgets.mu.Unlock()
 	return spend, nil
 }
 
@@ -109,11 +117,8 @@ func New(p *proxy.Proxy, keys *auth.KeyStore, st *store.Store, cfgPath, adminPas
 			// resolve from the warm upstream catalog — cache-hit only, the models
 			// path must never fetch upstream (see Registry.WildcardCatalog).
 			p.Reg.WildcardCatalog = wildcardCatalogIDs
-			for _, pv := range p.Reg.Config().Providers {
-				if quotaSource(pv.BaseURL) != "" {
-					p.QuotaExhausted = quotaExhausted
-					break
-				}
+			if hasQuotaSource(p.Reg.Config().Providers) {
+				p.SetQuotaExhausted(quotaExhausted)
 			}
 		}
 	}
@@ -124,7 +129,17 @@ func New(p *proxy.Proxy, keys *auth.KeyStore, st *store.Store, cfgPath, adminPas
 		sessions:   map[string]store.AdminSession{},
 		sso:        newSSOManager(ssoCfg),
 		loginFails: map[string]int{}, loginBanTil: map[string]time.Time{},
+		shutdownCh: make(chan struct{}),
 	}
+}
+
+// BeginShutdown signals long-lived admin streams (like /admin/api/live SSE) to
+// terminate immediately rather than blocking http.Server.Shutdown.
+func (s *Server) BeginShutdown() {
+	if s == nil || s.shutdownCh == nil {
+		return
+	}
+	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 }
 
 // ConfigureSSO applies an updated SSO configuration without restarting.
@@ -171,7 +186,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/logout", s.handleLogout)
 	mux.HandleFunc("/admin/api/", s.wrapAdmin(s.handleAdmin))
 	mux.HandleFunc("/", s.handleStatic)
-	return mux
+	return securityHeaders(mux)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		if !strings.HasPrefix(r.URL.Path, "/v1/") && !strings.HasPrefix(r.URL.Path, "/v1beta/") {
+			h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // wrap applies inbound auth + request timing.
@@ -547,35 +575,44 @@ func (s *Server) pruneMemorySessions(now time.Time) {
 	s.adminMu.Unlock()
 }
 
+func (s *Server) isAllowedOriginHost(r *http.Request, host string) bool {
+	if host == "" {
+		return false
+	}
+	var cfg *config.SSOConfig
+	if s.sso != nil {
+		cfg = s.sso.config()
+	}
+	if r.Host != "" && strings.EqualFold(host, r.Host) {
+		return true
+	}
+	if cfg != nil && cfg.TrustProxy {
+		if xfh := firstHeaderToken(r.Header.Get("X-Forwarded-Host")); xfh != "" && strings.EqualFold(host, xfh) {
+			return true
+		}
+	}
+	if cfg != nil && cfg.RedirectURL != "" {
+		if ru, err := url.Parse(cfg.RedirectURL); err == nil && ru.Host != "" && strings.EqualFold(host, ru.Host) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) checkSameOrigin(r *http.Request) bool {
-	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" && sfs != "same-origin" && sfs != "none" {
+	sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	if sfs != "" && sfs != "same-origin" && sfs != "none" {
 		return false
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		var cfg *config.SSOConfig
-		if s.sso != nil {
-			cfg = s.sso.config()
-		}
-		if r.Host != "" && strings.EqualFold(u.Host, r.Host) {
-			return true
-		}
-		if cfg != nil && cfg.TrustProxy {
-			if xfh := firstHeaderToken(r.Header.Get("X-Forwarded-Host")); xfh != "" && strings.EqualFold(u.Host, xfh) {
-				return true
-			}
-		}
-		if cfg != nil && cfg.RedirectURL != "" {
-			if ru, err := url.Parse(cfg.RedirectURL); err == nil && ru.Host != "" && strings.EqualFold(u.Host, ru.Host) {
-				return true
-			}
-		}
-		return false
+		return err == nil && s.isAllowedOriginHost(r, u.Host)
 	}
-	return true
+	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+		u, err := url.Parse(referer)
+		return err == nil && s.isAllowedOriginHost(r, u.Host)
+	}
+	return r.Header.Get("X-Yardmaster-CSRF") == "1" || sfs == "same-origin" || sfs == "none"
 }
 
 func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, sess store.AdminSession) error {
@@ -629,27 +666,77 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, sess store
 	return nil
 }
 
-func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if s.passwordLoginDisabled() {
-		http.Error(w, "password login is disabled", 403)
-		return
-	}
+func clientIP(r *http.Request) string {
 	// host part of RemoteAddr only — no trusted-proxy header parsing
 	// (X-Forwarded-For is client-controlled unless a trusted proxy rewrites it).
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if ip == "" {
 		ip = r.RemoteAddr
 	}
+	return ip
+}
+
+func (s *Server) isLoginBanned(ip string) bool {
 	s.adminMu.Lock()
-	if until, banned := s.loginBanTil[ip]; banned && time.Now().Before(until) {
-		s.adminMu.Unlock()
+	defer s.adminMu.Unlock()
+	until, banned := s.loginBanTil[ip]
+	return banned && time.Now().Before(until)
+}
+
+func (s *Server) recordLoginFail(ip string) {
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	if s.loginFails == nil {
+		s.loginFails = map[string]int{}
+	}
+	if s.loginBanTil == nil {
+		s.loginBanTil = map[string]time.Time{}
+	}
+	s.loginFails[ip]++
+	if s.loginFails[ip] >= loginMaxFails {
+		s.loginBanTil[ip] = time.Now().Add(loginBanWindow)
+	}
+	// the failure maps never expire on their own — a scanner rotating
+	// source IPs would grow them forever. Purge in place once large:
+	// lapsed bans and stale counts go; live entries stay and counts
+	// re-populate on the next failure.
+	if len(s.loginFails) > 1000 {
+		cutoff := time.Now().Add(-loginBanWindow)
+		for f := range s.loginFails {
+			if f == ip {
+				continue // never purge the requester's own fresh count
+			}
+			if _, banned := s.loginBanTil[f]; !banned || s.loginBanTil[f].Before(cutoff) {
+				delete(s.loginFails, f)
+			}
+		}
+		for f, until := range s.loginBanTil {
+			if until.Before(cutoff) {
+				delete(s.loginBanTil, f)
+			}
+		}
+	}
+}
+
+func (s *Server) clearLoginFails(ip string) {
+	s.adminMu.Lock()
+	delete(s.loginFails, ip) // success resets the consecutive-failure counter
+	s.adminMu.Unlock()
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.passwordLoginDisabled() {
+		http.Error(w, "password login is disabled", 403)
+		return
+	}
+	ip := clientIP(r)
+	if s.isLoginBanned(ip) {
 		// banned IPs get 429 even with the correct password — the ban is the point
 		w.Header().Set("Retry-After", strconv.Itoa(loginRetryAfter))
 		http.Error(w, "too many failed login attempts", 429)
 		return
 	}
-	adminPass := s.adminPass
-	s.adminMu.Unlock()
+	adminPass := s.getAdminPass()
 
 	var req struct {
 		Password string `json:"password"`
@@ -658,39 +745,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", 400)
 		return
 	}
-	if adminPass == "" || subtle.ConstantTimeCompare([]byte(req.Password), []byte(adminPass)) != 1 {
-		s.adminMu.Lock()
-		s.loginFails[ip]++
-		if s.loginFails[ip] >= loginMaxFails {
-			s.loginBanTil[ip] = time.Now().Add(loginBanWindow)
-		}
-		// the failure maps never expire on their own — a scanner rotating
-		// source IPs would grow them forever. Purge in place once large:
-		// lapsed bans and stale counts go; live entries stay and counts
-		// re-populate on the next failure.
-		if len(s.loginFails) > 1000 {
-			cutoff := time.Now().Add(-loginBanWindow)
-			for f := range s.loginFails {
-				if f == ip {
-					continue // never purge the requester's own fresh count
-				}
-				if _, banned := s.loginBanTil[f]; !banned || s.loginBanTil[f].Before(cutoff) {
-					delete(s.loginFails, f)
-				}
-			}
-			for f, until := range s.loginBanTil {
-				if until.Before(cutoff) {
-					delete(s.loginBanTil, f)
-				}
-			}
-		}
-		s.adminMu.Unlock()
+	if !config.VerifyPassword(req.Password, adminPass) {
+		s.recordLoginFail(ip)
 		http.Error(w, "unauthorized", 401)
 		return
 	}
-	s.adminMu.Lock()
-	delete(s.loginFails, ip) // success resets the consecutive-failure counter
-	s.adminMu.Unlock()
+	s.clearLoginFails(ip)
 	if err := s.issueSession(w, r, store.AdminSession{AuthType: "password", Name: "admin"}); err != nil {
 		http.Error(w, "entropy failure", 500)
 		return
@@ -709,11 +769,11 @@ func (s *Server) sessionAllowed(sess store.AdminSession) bool {
 	}
 }
 
-func (s *Server) currentSession(r *http.Request) (store.AdminSession, bool) {
+func (s *Server) authenticateAdmin(r *http.Request) (store.AdminSession, bool, bool) {
 	// AR_ALLOW_ANON_ADMIN=1: demo/screenshot mode — dashboard open without login.
 	// Never enable on a routed interface.
 	if os.Getenv("AR_ALLOW_ANON_ADMIN") == "1" {
-		return store.AdminSession{AuthType: "anon", Name: "anon"}, true
+		return store.AdminSession{AuthType: "anon", Name: "anon"}, true, false
 	}
 	if c, err := r.Cookie("ar_admin"); err == nil && c.Value != "" {
 		hash := sessionTokenHash(c.Value)
@@ -726,29 +786,42 @@ func (s *Server) currentSession(r *http.Request) (store.AdminSession, bool) {
 		s.adminMu.Unlock()
 		if ok {
 			if !s.sessionAllowed(sess) {
-				return store.AdminSession{}, false
+				return store.AdminSession{}, false, false
 			}
-			return sess, true
+			return sess, true, false
 		}
 		if s.Store != nil {
 			if loaded, found, err := s.Store.LoadAdminSession(hash); err == nil && found {
 				if !s.sessionAllowed(loaded) {
-					return store.AdminSession{}, false
+					return store.AdminSession{}, false, false
 				}
 				s.adminMu.Lock()
 				s.sessions[hash] = loaded
 				s.adminMu.Unlock()
-				return loaded, true
+				return loaded, true, false
 			}
 		}
 	}
 	if !s.passwordLoginDisabled() {
-		adminPass := s.getAdminPass()
-		if _, pw, ok := r.BasicAuth(); ok && adminPass != "" && subtle.ConstantTimeCompare([]byte(pw), []byte(adminPass)) == 1 {
-			return store.AdminSession{AuthType: "basic", Name: "admin"}, true
+		if _, pw, hasBasic := r.BasicAuth(); hasBasic {
+			ip := clientIP(r)
+			if s.isLoginBanned(ip) {
+				return store.AdminSession{}, false, true
+			}
+			adminPass := s.getAdminPass()
+			if config.VerifyPassword(pw, adminPass) {
+				s.clearLoginFails(ip)
+				return store.AdminSession{AuthType: "basic", Name: "admin"}, true, false
+			}
+			s.recordLoginFail(ip)
 		}
 	}
-	return store.AdminSession{}, false
+	return store.AdminSession{}, false, false
+}
+
+func (s *Server) currentSession(r *http.Request) (store.AdminSession, bool) {
+	sess, ok, _ := s.authenticateAdmin(r)
+	return sess, ok
 }
 
 func (s *Server) adminAuthed(r *http.Request) bool {
@@ -758,7 +831,12 @@ func (s *Server) adminAuthed(r *http.Request) bool {
 
 func (s *Server) wrapAdmin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := s.currentSession(r)
+		sess, ok, banned := s.authenticateAdmin(r)
+		if banned {
+			w.Header().Set("Retry-After", strconv.Itoa(loginRetryAfter))
+			http.Error(w, "too many failed login attempts", 429)
+			return
+		}
 		if !ok {
 			http.Error(w, "unauthorized", 401)
 			return
@@ -841,6 +919,7 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		}
 		out := make([]map[string]any, 0, len(s.Proxy.Reg.Config().Keys))
 		for _, k := range s.Proxy.Reg.Config().Keys {
+			spent := s.monthSpentFresh(k.Name)
 			row := map[string]any{
 				"name": k.Name, "key_suffix": suffix(k.Key), "allow": k.Allow, "rpm": k.RPM,
 				"usage": k.Usage, // nil = allowed (default ON)
@@ -850,10 +929,10 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				"last_used":  lastUsed[k.Name],
 				// month-to-date spend vs the monthly_usd cap (0 = unlimited)
 				"monthly_usd": k.MonthlyUSD,
-				"month_spent": s.monthSpentFresh(k.Name),
+				"month_spent": spent,
 			}
 			if k.MonthlyUSD > 0 {
-				row["month_limit_pct"] = s.monthLimitPct(k) // omitted when unlimited
+				row["month_limit_pct"] = spent / k.MonthlyUSD * 100 // omitted when unlimited
 			}
 			out = append(out, row)
 		}
@@ -867,22 +946,25 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 					"disabled": i < len(p.Auth.KeyDisabled) && p.Auth.KeyDisabled[i]})
 			}
 			out = append(out, map[string]any{
-				"name": p.Name, "wire": p.Wire, "base_url": p.BaseURL,
+				"name": p.Name, "wire": p.Wire, "base_url": p.BaseURL, "proxy_url": p.ProxyURL,
 				"models": nonNil(p.Models), "dispatch_interval_ms": p.DispatchIntervalMS,
-				"dispatch_burst":    p.DispatchBurst,
-				"prefix":            p.Prefix,
-				"preset":            p.Preset,
-				"disabled":          p.Disabled,
-				"session":           p.Session,
-				"rotation":          p.Rotation,
-				"subscription":      p.Subscription,
-				"auth_type":         p.Auth.Type,
-				"adaptive_thinking": p.AdaptiveThinking, "inject_cache_control": p.InjectCacheControl,
-				"zcode_signing": p.ZcodeSigning,
-				"start_plan":    p.StartPlan,
-				"extra_headers": p.ExtraHeaders, "body_overrides": p.BodyOverrides,
-				"connections": conns,
-				"accounts":    oauthAccountStates(p, s.Proxy.Pool),
+				"dispatch_burst":      p.DispatchBurst,
+				"prefix":              p.Prefix,
+				"preset":              p.Preset,
+				"disabled":            p.Disabled,
+				"session":             p.Session,
+				"rotation":            p.Rotation,
+				"subscription":        p.Subscription,
+				"auth_type":           p.Auth.Type,
+				"adaptive_thinking":   p.AdaptiveThinking, "inject_cache_control": p.InjectCacheControl,
+				"zcode_signing":       p.ZcodeSigning,
+				"start_plan":          p.StartPlan,
+				"extra_headers":       p.ExtraHeaders, "body_overrides": p.BodyOverrides,
+				"body_overrides_mode": p.BodyOverridesMode,
+				"headers_timeout_s":   p.HeadersTimeoutS,
+				"skip_when_exhausted": p.SkipWhenExhausted,
+				"connections":         conns,
+				"accounts":            oauthAccountStates(p, s.Proxy.Pool),
 			})
 		}
 		writeJSON(map[string]any{"providers": out})
@@ -1376,10 +1458,21 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 					} else {
 						p.StartPlan = x.StartPlan
 					}
+					if f.ProxyURL == nil {
+						p.ProxyURL = x.ProxyURL
+					}
+					if f.BodyOverridesMode == nil {
+						p.BodyOverridesMode = x.BodyOverridesMode
+					}
+					if f.SkipWhenExhausted == nil {
+						p.SkipWhenExhausted = x.SkipWhenExhausted
+					}
+					if f.HeadersTimeoutS == nil {
+						p.HeadersTimeoutS = x.HeadersTimeoutS
+					}
 					p.Auth.Type = x.Auth.Type // form is static-only; never downgrade oauth
 					p.Auth.OAuth = x.Auth.OAuth
 					p.ModelMap = x.ModelMap
-					p.HeadersTimeoutS = x.HeadersTimeoutS
 					c.Providers[i] = p
 					return nil
 				}
@@ -1451,7 +1544,10 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(map[string]any{"ok": true})
 	case path == "reload" && r.Method == "POST":
-		s.Reload()
+		if err := s.Reload(); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
 		writeJSON(map[string]any{"ok": true})
 	case path == "config" && r.Method == "GET":
 		cfg := s.Proxy.Reg.Config()
@@ -1558,6 +1654,9 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !s.mutate(w, func(c *config.Config) error {
+			if in.Affinity == nil {
+				in.Affinity = c.Routing.Affinity
+			}
 			c.Routing = in
 			return nil
 		}) {
@@ -1574,7 +1673,7 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 // config.Cost the proxy bills with. Estimate by definition — models without a
 // price entry contribute nothing.
 func (s *Server) cacheSaved(sum *store.Summary, d time.Duration) {
-	if s.Proxy == nil || s.Proxy.Cost == nil {
+	if s.Proxy == nil || !s.Proxy.HasCost() {
 		return
 	}
 	// light token-only query — BreakdownBy would run the O(n²) TTFT percentile
@@ -1585,7 +1684,7 @@ func (s *Server) cacheSaved(sum *store.Summary, d time.Duration) {
 	}
 	var saved float64
 	for _, b := range rows {
-		c := s.Proxy.Cost(b.Model)
+		c := s.Proxy.CostFor(b.Model)
 		saved += float64(b.CacheRead)/1e6*max(0, c.Input-c.CacheRead) +
 			float64(b.CacheWrite)/1e6*max(0, c.Input-c.CacheWrite)
 	}
@@ -1640,7 +1739,10 @@ func (s *Server) mutate(w http.ResponseWriter, fn func(*config.Config) error) bo
 		http.Error(w, err.Error(), 500)
 		return false
 	}
-	s.reloadLocked()
+	if err := s.reloadLocked(); err != nil {
+		http.Error(w, err.Error(), 500)
+		return false
+	}
 	return true
 }
 
@@ -1649,6 +1751,7 @@ type providerForm struct {
 	Name               string            `json:"name"`
 	Wire               string            `json:"wire"`
 	BaseURL            string            `json:"base_url"`
+	ProxyURL           *string           `json:"proxy_url"`
 	Models             []string          `json:"models"`
 	Keys               []string          `json:"keys"`
 	KeyLabels          []string          `json:"keyLabels"`
@@ -1667,9 +1770,18 @@ type providerForm struct {
 	StartPlan          *bool             `json:"start_plan"`           // nil = omitted (keep stored)
 	ExtraHeaders       map[string]string `json:"extra_headers"`        // nil = omitted (keep stored on update)
 	BodyOverrides      map[string]any    `json:"body_overrides"`       // nil = omitted (keep stored on update)
+	BodyOverridesMode  *string           `json:"body_overrides_mode"`  // nil = omitted (keep stored)
+	HeadersTimeoutS    *int              `json:"headers_timeout_s"`    // nil = omitted (keep stored)
+	SkipWhenExhausted  *bool             `json:"skip_when_exhausted"`  // nil = omitted (keep stored)
 }
 
 func derefBool(p *bool) bool { return p != nil && *p }
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
 func derefInt(p *int) int {
 	if p == nil {
 		return 0
@@ -1722,6 +1834,7 @@ func (f providerForm) provider() (*config.Provider, error) {
 		Prefix:             prefix,
 		Wire:               f.Wire,
 		BaseURL:            f.BaseURL,
+		ProxyURL:           derefStr(f.ProxyURL),
 		Auth:               config.AuthConf{Type: "static", Keys: f.Keys, KeyLabels: f.KeyLabels, KeyDisabled: f.KeyDisabled},
 		Models:             f.Models,
 		Session:            session,
@@ -1737,6 +1850,9 @@ func (f providerForm) provider() (*config.Provider, error) {
 		StartPlan:          derefBool(f.StartPlan),
 		ExtraHeaders:       f.ExtraHeaders,
 		BodyOverrides:      f.BodyOverrides,
+		BodyOverridesMode:  derefStr(f.BodyOverridesMode),
+		HeadersTimeoutS:    derefInt(f.HeadersTimeoutS),
+		SkipWhenExhausted:  derefBool(f.SkipWhenExhausted),
 	}, nil
 }
 
@@ -1834,6 +1950,8 @@ func (s *Server) serveLive(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.shutdownCh:
+			return
 		case <-tick.C:
 			inflight, total := s.Proxy.Stats()
 			payload, _ := json.Marshal(map[string]any{
@@ -1848,18 +1966,30 @@ func (s *Server) serveLive(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Reload re-reads the config file and hot-swaps registry + keys + SSO.
-func (s *Server) Reload() {
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
-	s.reloadLocked()
+func hasQuotaSource(providers []*config.Provider) bool {
+	for _, pv := range providers {
+		if pv != nil && quotaSource(pv.BaseURL) != "" {
+			return true
+		}
+	}
+	return false
 }
 
-func (s *Server) reloadLocked() {
+// Reload re-reads the config file and hot-swaps registry + keys + SSO.
+func (s *Server) Reload() error {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	return s.reloadLocked()
+}
+
+func (s *Server) reloadLocked() error {
+	if s.ConfigPath == "" {
+		return fmt.Errorf("reload unavailable: started without a config file")
+	}
 	cfg, err := config.Load(s.ConfigPath)
 	if err != nil {
 		fmt.Printf("reload failed: %v\n", err)
-		return
+		return err
 	}
 	if s.Proxy != nil {
 		if s.Proxy.Reg != nil {
@@ -1868,6 +1998,13 @@ func (s *Server) reloadLocked() {
 		if s.Proxy.Pool != nil {
 			s.Proxy.Pool.RegisterConfig(cfg)
 		}
+		s.Proxy.SetCost(cfg.CostFor)
+		if hasQuotaSource(cfg.Providers) {
+			s.Proxy.SetQuotaExhausted(quotaExhausted)
+		} else {
+			s.Proxy.SetQuotaExhausted(nil)
+		}
+		s.Proxy.PruneProxyClients(cfg.Providers)
 	}
 	if s.Keys != nil {
 		s.Keys.Replace(cfg.Keys)
@@ -1883,6 +2020,7 @@ func (s *Server) reloadLocked() {
 	}
 	s.ConfigureSSO(cfg.SSO)
 	fmt.Printf("config reloaded (%d providers, %d keys)\n", len(cfg.Providers), len(cfg.Keys))
+	return nil
 }
 
 // ---- static dashboard ----
@@ -1911,7 +2049,19 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 	case strings.HasSuffix(path, ".svg"):
 		w.Header().Set("Content-Type", "image/svg+xml")
+	case strings.HasSuffix(path, ".png"):
+		w.Header().Set("Content-Type", "image/png")
+	case strings.HasSuffix(path, ".ico"):
+		w.Header().Set("Content-Type", "image/x-icon")
+	case strings.HasSuffix(path, ".webp"):
+		w.Header().Set("Content-Type", "image/webp")
+	case strings.HasSuffix(path, ".woff2"):
+		w.Header().Set("Content-Type", "font/woff2")
 	}
-	w.Header().Set("Cache-Control", "no-cache")
+	if strings.HasPrefix(path, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	w.Write(b)
 }

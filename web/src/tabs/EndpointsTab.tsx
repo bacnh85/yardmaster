@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { get, post, put, del, KeyCreated, KeyRow } from "../api";
 import { useApi } from "../hooks";
 import { Confirm, CopyBtn, Empty, ErrorBanner, Modal, PageHead, toast } from "../components";
@@ -45,6 +45,12 @@ export function EndpointsTab() {
   const [showAdd, setShowAdd] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    if (!created) return;
+    const t = setTimeout(() => setCreated(null), 120_000);
+    return () => clearTimeout(t);
+  }, [created]);
+
   // API base as reachable from THIS browser (origin — tunnel/proxy-safe).
   // When yardmaster binds an explicit host (e.g. 127.0.0.1:8787), that is also
   // shown as the machine-local URL; ":8787" binds all interfaces so origin
@@ -58,13 +64,14 @@ export function EndpointsTab() {
     setErr("");
     setBusy(true);
     try {
-      const r = (await post("keys", { name: name.trim(), allow, usage: allowUsage })) as KeyCreated;
+      const createdName = name.trim();
+      const r = (await post("keys", { name: createdName, allow, usage: allowUsage })) as KeyCreated;
       setCreated(r);
       setShowAdd(false);
       setName("");
       setAllow([]);
       reload();
-      toast(`key "${r.key.slice(0, 12)}…" created`);
+      toast(`key "${createdName}" created`);
     } catch (e2) {
       setErr(String(e2 instanceof Error ? e2.message : e2));
     } finally {
@@ -157,6 +164,7 @@ export function EndpointsTab() {
               new key (shown once): <span className="mono">{created.key}</span>
             </span>
             <CopyBtn text={created.key} what="key" />
+            <button type="button" className="btn sm" onClick={() => setCreated(null)}>Dismiss</button>
           </div>
         )}
         {loading && keys.length === 0 ? <div className="faint" style={{ padding: 12 }}>loading…</div>

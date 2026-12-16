@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -61,6 +62,8 @@ func writeJSONBody(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+const zaiFlowMaxFlows = 64
+
 func (s *zaiLoginStore) put(id string, f zaiLoginFlow) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -69,6 +72,12 @@ func (s *zaiLoginStore) put(id string, f zaiLoginFlow) {
 	for k, v := range s.flows {
 		if now.After(v.expiresAt) {
 			delete(s.flows, k)
+		}
+	}
+	if len(s.flows) >= zaiFlowMaxFlows {
+		for k := range s.flows {
+			delete(s.flows, k)
+			break
 		}
 	}
 	s.flows[id] = f
@@ -135,7 +144,7 @@ func (s *Server) handleZaiLoginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	var env zcodeEnvelope
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil || env.Code != 0 {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&env); err != nil || env.Code != 0 {
 		msg := env.Msg
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
@@ -151,6 +160,11 @@ func (s *Server) handleZaiLoginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.Unmarshal(env.Data, &d); err != nil || d.FlowID == "" || d.AuthorizeURL == "" {
 		http.Error(w, "zai login init: invalid response data", 502)
+		return
+	}
+	authURL, uErr := url.Parse(d.AuthorizeURL)
+	if uErr != nil || (authURL.Scheme != "http" && authURL.Scheme != "https") || authURL.Host == "" {
+		http.Error(w, "zai login init: invalid authorize_url", 502)
 		return
 	}
 	exp := time.Unix(d.ExpiresAt, 0)
@@ -179,7 +193,7 @@ func (s *Server) handleZaiLoginPoll(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		zaiLoginBase()+"/api/v1/oauth/cli/poll/"+flowID, nil)
+		zaiLoginBase()+"/api/v1/oauth/cli/poll/"+url.PathEscape(flowID), nil)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -196,7 +210,7 @@ func (s *Server) handleZaiLoginPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var env zcodeEnvelope
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&env); err != nil {
 		writeJSONBody(w, map[string]any{"status": "pending"})
 		return
 	}
@@ -221,7 +235,7 @@ func (s *Server) handleZaiLoginPoll(w http.ResponseWriter, r *http.Request) {
 		zaiFlows.mu.Lock()
 		delete(zaiFlows.flows, flowID)
 		zaiFlows.mu.Unlock()
-		writeJSONBody(w, map[string]any{"status": "ready", "jwt": d.Token, "access_token": d.Zai.AccessToken})
+		writeJSONBody(w, map[string]any{"status": "ready", "jwt": d.Token})
 	case "failed":
 		writeJSONBody(w, map[string]any{"status": "failed", "error": "authorization failed or denied"})
 	default:

@@ -146,4 +146,13 @@ describe("SettingsTab SSO card", () => {
     expect(disablePwBox.checked).toBe(false);
     expect(disablePwBox.disabled).toBe(true);
   });
+
+  it("reloads config through post('reload') so X-Yardmaster-CSRF header is included", async () => {
+    await act(async () => root?.render(<SettingsTab />));
+    const reloadBtn = [...document.querySelectorAll("button")].find((b) => (b.textContent ?? "").includes("Reload config")) as HTMLButtonElement;
+    expect(reloadBtn).toBeTruthy();
+    await act(async () => reloadBtn.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(postPath).toBe("reload");
+    expect(document.body.textContent).toContain("config reloaded");
+  });
 });

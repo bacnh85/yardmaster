@@ -479,7 +479,7 @@ func Load(path string) (*Config, error) {
 
 func (c *Config) Defaults() {
 	if c.Listen == "" {
-		c.Listen = ":8787"
+		c.Listen = "127.0.0.1:8787"
 	}
 	if c.DBPath == "" {
 		c.DBPath = "yardmaster.db"
@@ -814,10 +814,16 @@ func (c *Config) CostFor(model string) Cost {
 	if v, ok := DefaultCosts[base]; ok {
 		return *v
 	}
+	var best *Cost
+	bestLen := -1
 	for prefix, v := range DefaultCosts {
-		if strings.HasPrefix(base, prefix) {
-			return *v
+		if strings.HasPrefix(base, prefix) && len(prefix) > bestLen {
+			bestLen = len(prefix)
+			best = v
 		}
+	}
+	if best != nil {
+		return *best
 	}
 	return Cost{}
 }

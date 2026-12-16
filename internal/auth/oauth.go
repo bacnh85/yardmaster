@@ -44,6 +44,7 @@ type oauthAcct struct {
 	// with no expiry must not be re-verified in a refresh loop.
 	noRefresh       bool
 	access, refresh string
+	seedRefresh     string    // initial refresh token from config; detects real operator seed rotation
 	expires         time.Time // zero = unknown; treated as stale after 1h without refresh
 	lastRefresh     time.Time
 	coolUntil       time.Time
@@ -110,18 +111,24 @@ func (p *OAuthPool) Register(providerName string, a *config.OAuthAcct) {
 		ex.accountID = a.AccountID
 		ex.formAuth = a.Kind == "qwen" || a.Kind == "codex"
 		ex.noRefresh = a.Kind == "copilot"
-		if a.RefreshTok != "" && a.RefreshTok != ex.refresh {
+		// Only overwrite the live (possibly rotated) refresh token if the config
+		// seed itself changed — reloading the untouched seed must not clobber a
+		// rotated refresh token already persisted to SQLite.
+		if a.RefreshTok != "" && a.RefreshTok != ex.seedRefresh && a.RefreshTok != ex.refresh {
+			ex.seedRefresh = a.RefreshTok
 			ex.refresh = a.RefreshTok
 			ex.access, ex.expires = "", time.Time{} // new seed → force refresh
+			ex.coolUntil, ex.lastErr, ex.lastStatus = time.Time{}, "", 0
 		}
 		return
 	}
 	acc := &oauthAcct{
 		provider: providerName, name: a.Name,
 		endpoint: a.TokenEndpoint, clientID: a.ClientID, accountID: a.AccountID,
-		refresh:   a.RefreshTok,
-		formAuth:  a.Kind == "qwen" || a.Kind == "codex", // RFC 6749 form-encoded refresh grant
-		noRefresh: a.Kind == "copilot", // long-lived GitHub token: no refresh grant
+		refresh:     a.RefreshTok,
+		seedRefresh: a.RefreshTok,
+		formAuth:    a.Kind == "qwen" || a.Kind == "codex", // RFC 6749 form-encoded refresh grant
+		noRefresh:   a.Kind == "copilot", // long-lived GitHub token: no refresh grant
 	}
 	// stored tokens win over the (possibly stale) config seed — they carry the
 	// rotated refresh token from the last run

@@ -155,4 +155,29 @@ describe("Login SSO modes", () => {
     expect(replaceSpy).toHaveBeenCalledWith(null, "", "/#tab=usage");
     replaceSpy.mockRestore();
   });
+
+  it("strips ?pw= from canonical #/tab?pw= hashes so it never leaks into ?next=", async () => {
+    history.replaceState(null, "", "/#/usage?pw=super-secret");
+    const replaceSpy = vi.spyOn(history, "replaceState");
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL) => {
+      const s = String(url);
+      if (s === "/admin/auth/status") {
+        return new Response(JSON.stringify({
+          authenticated: false,
+          password_enabled: false,
+          sso_enabled: true,
+          sso_provider_name: "Pocket ID",
+          sso_auto_redirect: false,
+        }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    await act(async () => {
+      root?.render(<App />);
+    });
+    expect(location.hash).toBe("#/usage");
+    expect(replaceSpy).toHaveBeenCalledWith(null, "", "/#/usage");
+    replaceSpy.mockRestore();
+  });
 });

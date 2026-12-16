@@ -1,7 +1,10 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { post, type ProbeResult } from "./api";
 import { Empty } from "./components";
 import { IconPlay } from "./icons";
+
+const isAbortError = (e: unknown): boolean =>
+  typeof e === "object" && e !== null && (e as { name?: string }).name === "AbortError";
 
 /** One selectable playground target: a config provider (key source) + its models. */
 export interface PgTarget {
@@ -31,6 +34,8 @@ export function Playground({ targets, model, onModel }: {
   const [provider, setProvider] = useState(target?.provider ?? "");
   const [keyIndex, setKeyIndex] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { abortRef.current?.abort(); }, []);
 
   const effProvider = targets.some((t) => t.provider === provider) ? provider : target?.provider ?? "";
   const effTarget = targets.find((t) => t.provider === effProvider);
@@ -48,6 +53,9 @@ export function Playground({ targets, model, onModel }: {
   const send = async () => {
     const text = input.trim();
     if (!text || busy || !model || !effProvider) return;
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     const messages = [...thread.current, { role: "user" as const, text }];
     thread.current = messages;
     setInput(""); setBusy(true); setErr(""); setVer((v) => v + 1);
@@ -57,17 +65,29 @@ export function Playground({ targets, model, onModel }: {
       const body = single
         ? { provider: effProvider, model, prompt: messages[0].text, key_index: selectedKeyIndex }
         : { provider: effProvider, model, messages: messages.map((m) => ({ role: m.role, content: m.text })), key_index: selectedKeyIndex };
-      const res = (await post("playground", body)) as ProbeResult;
+      const res = (await post("playground", body, ctrl.signal)) as ProbeResult;
+      if (ctrl.signal.aborted) return;
       thread.current = [...messages, { role: "assistant" as const, text: res.text || "(empty response)" }];
       setLast(res);
     } catch (e) {
-      setErr(String(e instanceof Error ? e.message : e).slice(0, 200));
-      thread.current = messages; // keep the user turn so retry is one Enter away
+      if (!isAbortError(e)) {
+        setErr(String(e instanceof Error ? e.message : e).slice(0, 200));
+      }
+      thread.current = messages;
     } finally {
+      if (abortRef.current === ctrl) abortRef.current = null;
       setBusy(false);
       setVer((v) => v + 1);
       requestAnimationFrame(() => listRef.current?.scrollTo({ top: listRef.current.scrollHeight }));
     }
+  };
+
+  const clearThread = () => {
+    if (busy) return;
+    thread.current = [];
+    setErr("");
+    setLast(null);
+    setVer((v) => v + 1);
   };
 
   // wildcard providers (models: []) serve everything — only a missing target
@@ -91,6 +111,9 @@ export function Playground({ targets, model, onModel }: {
             onChange={(e) => setKeyIndex(Number(e.target.value))}>
             {keys.map((c, i) => <option key={`${c.suffix}-${i}`} value={i}>{c.label || "key"} …{c.suffix}</option>)}
           </select>
+        </div>
+        <div className="field" style={{ alignSelf: "end" }}>
+          <button type="button" className="btn sm" onClick={clearThread} disabled={busy || thread.current.length === 0}>Clear</button>
         </div>
       </div>
       <div className="pg-thread" ref={listRef} aria-live="polite" aria-label="conversation">
@@ -121,6 +144,9 @@ export function Playground({ targets, model, onModel }: {
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
           }} />
+        {busy && (
+          <button className="btn sm" type="button" onClick={() => abortRef.current?.abort()}>Stop</button>
+        )}
         <button className="btn primary" type="submit" disabled={busy || !input.trim()}
           title="send (Enter)"><IconPlay size={14} /></button>
       </form>

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { authStatus, get, login, logout, type AuthStatus } from "./api";
-import { Toaster } from "./components";
+import { ErrorBoundary, Toaster } from "./components";
 import { TABS, tabFromHash, providerDetailFromHash, type Tab } from "./route";
 import {
-  IconActivity, IconChart, IconCache, IconGauge, IconList, IconKey, IconServer, IconSettings,
+  IconActivity, IconChart, IconCache, IconGauge, IconLayers, IconList, IconKey, IconServer, IconSettings,
   IconShield, IconSun, IconMoon, IconShuffle, IconLogOut,
 } from "./icons";
 import { LiveTab } from "./tabs/LiveTab";
@@ -32,7 +32,7 @@ const NAV: { group: string; tabs: { id: Tab; label: string; icon: React.ReactNod
   {
     group: "Access", tabs: [
       { id: "endpoints", label: "Endpoints", icon: <IconKey /> },
-      { id: "models", label: "Models", icon: <IconList /> },
+      { id: "models", label: "Models", icon: <IconLayers /> },
       { id: "providers", label: "Providers", icon: <IconServer /> },
       { id: "combos", label: "Combos", icon: <IconShuffle /> },
     ],
@@ -43,11 +43,34 @@ const NAV: { group: string; tabs: { id: Tab; label: string; icon: React.ReactNod
 // #/tab in the hash keeps the tab across refresh/back; legacy #tab=... and #pw=... still honored
 const tabFromLocation = (): Tab => tabFromHash(location.hash);
 
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function consumePasswordHash(): string | null {
-  const raw = location.hash.replace(/^#\/?/, "");
+  const hash = location.hash;
+  if (!hash) return null;
+  const qIdx = hash.indexOf("?");
+  if (qIdx >= 0) {
+    const pathPart = hash.slice(0, qIdx);
+    const params = new URLSearchParams(hash.slice(qIdx + 1));
+    const pw = params.get("pw");
+    if (pw === null) return null;
+    params.delete("pw");
+    const rest = params.toString();
+    const nextHash = rest ? `${pathPart}?${rest}` : pathPart;
+    history.replaceState(null, "", `${location.pathname}${location.search}${nextHash}`);
+    return pw;
+  }
+  const raw = hash.replace(/^#\/?/, "");
   const params = new URLSearchParams(raw);
   const pw = params.get("pw");
-  if (!pw) return null;
+  if (pw === null) return null;
   params.delete("pw");
   const rest = params.toString();
   const nextHash = rest ? `#${rest}` : "";
@@ -91,10 +114,15 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const pw = consumePasswordHash();
+    const allowHashLogin =
+      import.meta.env.DEV ||
+      location.hostname === "127.0.0.1" ||
+      location.hostname === "localhost" ||
+      location.hostname === "[::1]";
     (async () => {
       const status = await authStatus().catch(() => DEFAULT_AUTH);
       if (!active) return;
-      if (pw && !status.authenticated && status.password_enabled) {
+      if (pw && allowHashLogin && !status.authenticated && status.password_enabled) {
         try {
           await login(pw);
           const after = await authStatus().catch(() => ({ ...status, authenticated: true }));
@@ -143,7 +171,11 @@ export default function App() {
     history.pushState(null, "", "#/providers");
   };
 
-  useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", theme === "dark" ? "#1C1917" : "#115E59");
+  }, [theme]);
   // persist on explicit toggle only — a theme= hash link (headless captures) boots
   // with its dataset theme but must not clobber the visitor's saved choice
   const toggleTheme = () => {
@@ -163,7 +195,7 @@ export default function App() {
   const handleSignOut = async () => {
     try {
       const res = await logout();
-      if (res.logout_url) {
+      if (res.logout_url && isSafeHttpUrl(res.logout_url)) {
         defaultNavigate(res.logout_url);
         return;
       }
@@ -173,13 +205,15 @@ export default function App() {
 
   return (
     <div className="shell">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       <nav className="side" aria-label="main navigation">
         <div className="brand"><img src="/logo.png" alt="" width={20} height={20} />Yardmaster</div>
         {NAV.map((g) => (
           <div key={g.group} className="nav-group-wrap">
             <div className="nav-group">{g.group}</div>
             {g.tabs.map((t) => (
-              <button key={t.id} aria-current={tab === t.id ? "page" : undefined} className="nav-item" aria-label={t.label}
+              <button type="button" key={t.id} aria-current={tab === t.id ? "page" : undefined} className="nav-item"
+                aria-label={t.label}
                 onClick={() => selectTab(t.id)}>
                 {t.icon}<span>{t.label}</span>
               </button>
@@ -189,33 +223,35 @@ export default function App() {
         <div className="side-bottom">
           {userLabel && <div className="side-user" title={userLabel}>{userLabel}</div>}
           <div className="side-foot">
-            <button className="icon-btn" aria-label="toggle theme" title="toggle theme"
+            <button type="button" className="icon-btn" aria-label="toggle theme" title="toggle theme"
               onClick={toggleTheme}>
               {theme === "dark" ? <IconSun /> : <IconMoon />}
             </button>
             <div className="ver faint">{version ? `v${version}` : ""}</div>
             {auth.auth_type !== "anon" && auth.auth_type !== "basic" && (
-              <button className="icon-btn" aria-label="sign out" title="sign out" onClick={handleSignOut}>
+              <button type="button" className="icon-btn" aria-label="sign out" title="sign out" onClick={handleSignOut}>
                 <IconLogOut size={15} />
               </button>
             )}
           </div>
         </div>
       </nav>
-      <main>
-        {tab === "live" && <LiveTab />}
-        {tab === "usage" && <UsageTab />}
-        {tab === "cache" && <CacheTab />}
-        {tab === "quota" && <QuotaTab />}
-        {tab === "latency" && <LatencyTab />}
-        {tab === "requests" && <RequestsTab />}
-        {tab === "endpoints" && <EndpointsTab />}
-        {tab === "models" && <ModelsTab />}
-        {tab === "providers" && (
-          <ProvidersTab detail={providerDetail} onOpenDetail={openProviderDetail} onCloseDetail={closeProviderDetail} />
-        )}
-        {tab === "combos" && <CombosTab />}
-        {tab === "settings" && <SettingsTab />}
+      <main id="main-content" tabIndex={-1}>
+        <ErrorBoundary resetKey={`${tab}:${providerDetail}`}>
+          {tab === "live" && <LiveTab />}
+          {tab === "usage" && <UsageTab />}
+          {tab === "cache" && <CacheTab />}
+          {tab === "quota" && <QuotaTab />}
+          {tab === "latency" && <LatencyTab />}
+          {tab === "requests" && <RequestsTab />}
+          {tab === "endpoints" && <EndpointsTab />}
+          {tab === "models" && <ModelsTab />}
+          {tab === "providers" && (
+            <ProvidersTab detail={providerDetail} onOpenDetail={openProviderDetail} onCloseDetail={closeProviderDetail} />
+          )}
+          {tab === "combos" && <CombosTab />}
+          {tab === "settings" && <SettingsTab />}
+        </ErrorBoundary>
       </main>
       <Toaster />
     </div>
@@ -245,7 +281,7 @@ export function Login({
   navigateTo = defaultNavigate,
 }: {
   auth: AuthStatus;
-  onOk: () => void;
+  onOk: () => void | Promise<unknown>;
   navigateTo?: (url: string) => void;
 }) {
   const [pw, setPw] = useState("");
@@ -253,6 +289,8 @@ export function Login({
   const [info, setInfo] = useState("");
   const [busy, setBusy] = useState(false);
   const redirected = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);
@@ -306,13 +344,18 @@ export function Login({
           e.preventDefault();
           setBusy(true);
           setErr("");
-          login(pw).then(onOk).catch((ex: unknown) => {
-            const msg = ex instanceof Error ? ex.message : "";
-            setErr(msg || "wrong password");
-            setBusy(false);
-          });
+          login(pw)
+            .then(() => onOk())
+            .catch((ex: unknown) => {
+              if (!mounted.current) return;
+              const msg = ex instanceof Error ? ex.message : "";
+              setErr(msg || "wrong password");
+            })
+            .finally(() => {
+              if (mounted.current) setBusy(false);
+            });
         }}>
-          <input type="password" placeholder="admin password" value={pw} autoFocus={!auth.sso_enabled}
+          <input type="password" placeholder="admin password" autoComplete="current-password" value={pw} autoFocus={!auth.sso_enabled}
             onChange={(e) => setPw(e.target.value)} />
           <button className={auth.sso_enabled ? "btn" : "btn primary"} type="submit" disabled={busy || !pw}>
             {busy ? "signing in…" : "Sign in"}

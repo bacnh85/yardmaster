@@ -188,14 +188,14 @@ func (p *Proxy) adaptiveOrder(base, legacy []*provider.Target, pinned *provider.
 }
 
 func (p *Proxy) quotaBlocked(t *provider.Target) bool {
-	return t.Provider.SkipWhenExhausted && p.QuotaExhausted != nil && p.QuotaExhausted(t.Provider.Name)
+	return t.Provider.SkipWhenExhausted && p.isQuotaExhausted(t.Provider.Name)
 }
 
 func (p *Proxy) targetCooling(t *provider.Target) bool {
 	if t.AuthType == "oauth" {
 		return p.Pool != nil && p.Pool.Cooling(t.Provider.Name, t.AcctName)
 	}
-	return p.Cd != nil && p.Cd.Cooling(t.Provider.Name, t.APIKey)
+	return p.Cd != nil && p.Cd.Cooling(t.Provider.Name, cooldownKey(t))
 }
 
 func (p *Proxy) targetEligible(t *provider.Target) bool {

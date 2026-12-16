@@ -1,22 +1,67 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { get } from "./api";
 
-/** Run fn immediately and on an interval; cleaned up on unmount/deps change. */
-export function usePoll(fn: () => void, ms: number) {
+const isAbortError = (e: unknown): boolean =>
+  typeof e === "object" && e !== null && (e as { name?: string }).name === "AbortError";
+
+/** Run fn on an interval while enabled & document is visible; catches up once when tab becomes visible. */
+export function usePoll(fn: () => void, ms: number, enabled = true) {
+  const fnRef = useRef(fn);
+  fnRef.current = fn;
   useEffect(() => {
-    fn();
-    const t = setInterval(fn, ms);
-    return () => clearInterval(t);
-  }, [fn, ms]);
+    if (!enabled) return;
+    let missed = false;
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        missed = true;
+        return;
+      }
+      fnRef.current();
+    };
+    const t = setInterval(tick, ms);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden && missed) {
+        missed = false;
+        fnRef.current();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
+    }
+    return () => {
+      clearInterval(t);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
+    };
+  }, [ms, enabled]);
 }
 
-/** Force a re-render every `ms` (for ticking elapsed times). */
-export function useTick(ms = 1000) {
+/** Force a re-render every `ms` (for ticking elapsed times) while enabled and tab is visible. */
+export function useTick(ms = 1000, enabled = true) {
   const [, setN] = useState(0);
   useEffect(() => {
-    const t = setInterval(() => setN((n) => n + 1), ms);
-    return () => clearInterval(t);
-  }, [ms]);
+    if (!enabled) return;
+    const t = setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) {
+        setN((n) => n + 1);
+      }
+    }, ms);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        setN((n) => n + 1);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
+    }
+    return () => {
+      clearInterval(t);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
+    };
+  }, [ms, enabled]);
 }
 
 export interface ApiState<T> {
@@ -26,18 +71,46 @@ export interface ApiState<T> {
   reload: () => void;
 }
 
-/** Fetch an admin API path; keeps stale data while reloading, exposes retry. */
+/** Fetch an admin API path with request cancellation & stale-response protection. */
 export function useApi<T>(path: string | null): ApiState<T> {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(Boolean(path));
+  const seqRef = useRef(0);
+  const hasDataRef = useRef(false);
+  const ctrlRef = useRef<AbortController | null>(null);
   const load = useCallback(() => {
-    if (!path) return;
-    get(path)
-      .then((d: T) => { setData(d); setError(""); setLoading(false); })
-      .catch((e: unknown) => { setError(String(e instanceof Error ? e.message : e)); setLoading(false); });
+    ctrlRef.current?.abort();
+    const seq = ++seqRef.current;
+    if (!path) {
+      ctrlRef.current = null;
+      setLoading(false);
+      return;
+    }
+    if (!hasDataRef.current) {
+      setLoading(true);
+    }
+    const ctrl = new AbortController();
+    ctrlRef.current = ctrl;
+    get(path, ctrl.signal)
+      .then((d: T) => {
+        if (seq !== seqRef.current) return;
+        hasDataRef.current = true;
+        setData(d);
+        setError("");
+        setLoading(false);
+      })
+      .catch((e: unknown) => {
+        if (seq !== seqRef.current || isAbortError(e)) return;
+        setError(String(e instanceof Error ? e.message : e));
+        setLoading(false);
+      });
   }, [path]);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => () => {
+    seqRef.current++;
+    ctrlRef.current?.abort();
+  }, []);
   return { data, error, loading, reload: load };
 }
 

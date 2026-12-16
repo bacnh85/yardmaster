@@ -276,9 +276,9 @@ func TestAdaptiveAffinityQuotaAndCooldown(t *testing.T) {
 		return a
 	}
 	request("pin", "a") // healthy sticky pin beats speed
-	p.Cd.Mark429("a", "ka", "30")
+	p.Cd.Mark429("a", cooldownStaticKey("ka"), "30")
 	request("pin", "b") // skips do not emit an observation
-	p.Cd.Reset("a", "ka")
+	p.Cd.Reset("a", cooldownStaticKey("ka"))
 
 	// Both targets were eligible during ranking; both are quota exhausted by
 	// dispatch. Although b ranked first, the fail-open candidate must be a.
@@ -312,7 +312,7 @@ func TestAdaptiveSkipsCoolingOAuthAccount(t *testing.T) {
 	}
 	for _, eligible := range []int{1, 0} {
 		if eligible == 0 {
-			p.Cd.Mark429("b", "kb", "30")
+			p.Cd.Mark429("b", cooldownStaticKey("kb"), "30")
 		}
 		if got := p.adaptiveOrder(tgts, tgts, pinned, adaptivePoolKey{combo: "combo/m"}); &got[0] != &tgts[0] || p.adaptive.generation != 0 {
 			t.Fatalf("%d eligible members must use legacy order without ranking", eligible)

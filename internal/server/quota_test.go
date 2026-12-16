@@ -29,11 +29,14 @@ const ccCreditsJSON = `{"credits":{"belowThreshold":false,"creditThreshold":0,"m
 // handler's host-matched URL derivation is exercised end to end.
 type redirectRT struct {
 	base *url.URL
+	mu   *sync.Mutex
 	hits *int
 }
 
 func (rt redirectRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
 	*rt.hits++
+	rt.mu.Unlock()
 	req.URL.Scheme = rt.base.Scheme
 	req.URL.Host = rt.base.Host
 	return http.DefaultTransport.RoundTrip(req)
@@ -46,7 +49,7 @@ func resetQuotaCache(t *testing.T, hits *int, upURL string) *url.URL {
 		t.Fatal(err)
 	}
 	origClient, origReport, origUntil := quotaClient, quotaReport, quotaUntil
-	quotaClient = &http.Client{Timeout: 5 * time.Second, Transport: redirectRT{base: u, hits: hits}}
+	quotaClient = &http.Client{Timeout: 5 * time.Second, Transport: redirectRT{base: u, mu: &sync.Mutex{}, hits: hits}}
 	quotaReport, quotaUntil = nil, time.Time{}
 	t.Cleanup(func() { quotaClient, quotaReport, quotaUntil = origClient, origReport, origUntil })
 	return u

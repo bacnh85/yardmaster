@@ -62,8 +62,42 @@ type ssoManager struct {
 }
 
 func newSSOHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil // SSO metadata/OIDC requests must dial directly so ProxyFromEnvironment cannot bypass DialContext
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if isBlockedMetadataHost(host) {
+			return nil, errors.New("blocked metadata host")
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, errors.New("no addresses resolved")
+		}
+		for _, ip := range ips {
+			if isBlockedMetadataIP(ip.IP) {
+				return nil, errors.New("blocked metadata IP address")
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
 	return &http.Client{
-		Timeout: 15 * time.Second,
+		Timeout:   15 * time.Second,
+		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return errors.New("too many redirects")
@@ -79,6 +113,22 @@ func newSSOHTTPClient() *http.Client {
 	}
 }
 
+func isBlockedMetadataIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	// AWS IMDSv2 IPv6 endpoint
+	if addr == netip.MustParseAddr("fd00:ec2::254") {
+		return true
+	}
+	return false
+}
+
 func isBlockedMetadataHost(hostname string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
 	if h == "metadata.google.internal" || h == "metadata" {
@@ -88,6 +138,7 @@ func isBlockedMetadataHost(hostname string) bool {
 	if err != nil {
 		return false
 	}
+	addr = addr.Unmap()
 	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
 		return true
 	}

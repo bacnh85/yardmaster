@@ -1,36 +1,64 @@
 import { useEffect, useState } from "react";
-import { get, fmtDur, fmtMs, fmtN, LivePayload } from "../api";
+import { authStatus, get, fmtDur, fmtMs, fmtN, LivePayload } from "../api";
 import { useTick } from "../hooks";
 import { Empty, PageHead } from "../components";
 
-const BOOT = new URLSearchParams(location.hash.slice(1)); // read once: pw flow clears the hash
+const isShotMode = () => {
+  const hash = location.hash;
+  if (!hash) return false;
+  const qIdx = hash.indexOf("?");
+  const raw = qIdx >= 0 ? hash.slice(qIdx + 1) : hash.replace(/^#\/?/, "");
+  return Boolean(new URLSearchParams(raw).get("shot"));
+};
+
+const SHOT = isShotMode(); // read once: pw flow clears the hash
 
 export function LiveTab() {
   const [live, setLive] = useState<LivePayload | null>(null);
   const [connected, setConnected] = useState(false);
   const [everConnected, setEverConnected] = useState(false);
   const [slowStart, setSlowStart] = useState(false);
-  useTick(1000); // keep elapsed cells ticking
+  useTick(1000, Boolean(live && live.active.length > 0)); // keep elapsed cells ticking only when active requests exist
 
   useEffect(() => {
     // shot=1: single snapshot via fetch (for headless captures) instead of SSE
-    if (BOOT.get("shot")) {
-      get("summary?hours=1")
+    if (SHOT) {
+      const ctrl = new AbortController();
+      get("summary?hours=1", ctrl.signal)
         .then((s: { inflight: number; total: number }) => {
           setLive({ active: [], inflight: s.inflight, total: s.total });
           setConnected(true);
           setEverConnected(true);
         })
-        .catch(() => setConnected(false));
-      return;
+        .catch((e: unknown) => {
+          if (typeof e === "object" && e !== null && (e as { name?: string }).name === "AbortError") return;
+          setConnected(false);
+        });
+      return () => ctrl.abort();
     }
+    let active = true;
+    let probingAuth = false;
     const es = new EventSource("/admin/api/live");
     es.onopen = () => { setConnected(true); setEverConnected(true); };
     es.onmessage = (m) => {
       try { setLive(JSON.parse(m.data)); } catch { /* partial frame — wait for the next one */ }
     };
-    es.onerror = () => setConnected(false);
-    return () => es.close();
+    es.onerror = () => {
+      setConnected(false);
+      if (probingAuth) return;
+      probingAuth = true;
+      authStatus()
+        .then((s) => {
+          if (!active) return;
+          if (!s.authenticated) {
+            es.close();
+            window.dispatchEvent(new CustomEvent("auth:unauthorized"));
+          }
+        })
+        .catch(() => {})
+        .finally(() => { probingAuth = false; });
+    };
+    return () => { active = false; es.close(); };
   }, []);
   // "connecting…" only after a grace period — fast loads must never see a banner
   useEffect(() => {
@@ -76,7 +104,7 @@ export function LiveTab() {
                         <td>{a.provider}</td>
                         <td>{a.key}</td>
                         <td className="n">{a.ttft_ms > 0 ? fmtMs(a.ttft_ms) : "…"}</td>
-                        <td className="n">{fmtDur(Date.now() - a.start)}</td>
+                        <td className="n">{fmtDur(Math.max(0, Date.now() - a.start))}</td>
                       </tr>
                     ))}
                   </tbody>

@@ -397,3 +397,37 @@ func TestStoreDeleteOAuth(t *testing.T) {
 		t.Fatalf("row survived delete: %q %q", a, rt)
 	}
 }
+
+func TestOAuthPoolPreservesRotatedRefreshTokenOnSeedReload(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// Simulate an account whose seed is rt-seed-1 in config, already rotated in DB to rt-rotated.
+	st.SaveOAuth("prov", "acct", "at-live", "rt-rotated", time.Now().Add(time.Hour).UnixMilli())
+
+	p := NewOAuthPool(st)
+	defer p.Close()
+	p.Register("prov", &config.OAuthAcct{Name: "acct", Kind: "codex", RefreshTok: "rt-seed-1"})
+
+	// Reloading the unchanged config seed must keep the rotated live refresh token.
+	p.Register("prov", &config.OAuthAcct{Name: "acct", Kind: "codex", RefreshTok: "rt-seed-1"})
+	p.mu.Lock()
+	got := p.accts["prov/acct"]
+	if got == nil || got.refresh != "rt-rotated" || got.access != "at-live" {
+		p.mu.Unlock()
+		t.Fatalf("unchanged seed reload clobbered rotated token: %+v", got)
+	}
+	p.mu.Unlock()
+
+	// Replacing the config seed with a brand new operator seed must take effect.
+	p.Register("prov", &config.OAuthAcct{Name: "acct", Kind: "codex", RefreshTok: "rt-seed-2"})
+	p.mu.Lock()
+	got = p.accts["prov/acct"]
+	if got.refresh != "rt-seed-2" || got.access != "" {
+		p.mu.Unlock()
+		t.Fatalf("new config seed did not replace rotated token: %+v", got)
+	}
+	p.mu.Unlock()
+}

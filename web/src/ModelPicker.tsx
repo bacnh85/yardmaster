@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
 /** One routable model id from GET /admin/api/routable. */
 export interface RoutableModel { id: string; family: string }
@@ -35,6 +35,7 @@ export function ModelPicker({ models, value, onChange }: {
   value: string[];
   onChange: (v: string[]) => void;
 }) {
+  const uid = useId();
   const [query, setQuery] = useState("");
   const [pattern, setPattern] = useState("");
   // "all models" is the empty selection (server coerces [] → ["*"]). A plain
@@ -45,9 +46,11 @@ export function ModelPicker({ models, value, onChange }: {
   const all = !off && (value.length === 0 || (value.length === 1 && value[0] === "*"));
   const q = query.trim().toLowerCase();
 
-  const filtered = useMemo(() => {
-    const hits = q ? models.filter((m) => m.id.toLowerCase().includes(q) || m.family.includes(q)) : models;
-    return hits.slice(0, 200); // ponytail: cap render; refine search beyond 200 hits
+  const { filtered, totalMatches } = useMemo(() => {
+    const hits = q
+      ? models.filter((m) => m.id.toLowerCase().includes(q) || m.family.toLowerCase().includes(q))
+      : models;
+    return { filtered: hits.slice(0, 200), totalMatches: hits.length }; // cap render; refine search beyond 200 hits
   }, [models, q]);
 
   const toggle = (id: string) => {
@@ -64,12 +67,12 @@ export function ModelPicker({ models, value, onChange }: {
   };
 
   const summary = allowSummary(value, models);
-  const rowId = (v: string) => `mp-${v.replace(/[^a-z0-9-]/gi, "_")}`;
+  const allId = `mp-all-${uid}`;
 
   return (
     <div className="mp">
-      <label className="checkbox" htmlFor="mp-all">
-        <input id="mp-all" type="checkbox" checked={all}
+      <label className="checkbox" htmlFor={allId}>
+        <input id={allId} type="checkbox" checked={all}
           onChange={(e) => (e.target.checked
             ? (setOff(false), onChange([]))
             : (setOff(true), value.length === 1 && value[0] === "*" && onChange([])))} />
@@ -98,15 +101,18 @@ export function ModelPicker({ models, value, onChange }: {
           <div className="mp-list" role="group" aria-label="routable models">
             {models.length === 0 ? <div className="faint" style={{ padding: 8 }}>no routable models — use a pattern below</div>
               : filtered.length === 0 ? <div className="faint" style={{ padding: 8 }}>no match — add it as a pattern below</div>
-              : filtered.map((m) => (
-                <label key={m.id} className="mp-row" htmlFor={rowId(m.id)}>
-                  <input id={rowId(m.id)} type="checkbox" checked={value.includes(m.id)}
-                    onChange={() => toggle(m.id)} />
-                  <span className="mono">{m.id}</span>
-                  {m.family === "decision" && <span className="badge" title="decision models — advertised on /v1/systemone/models">clf</span>}
-                </label>
-              ))}
-            {q && models.filter((m) => m.id.toLowerCase().includes(q) || m.family.includes(q)).length > filtered.length && (
+              : filtered.map((m, i) => {
+                const rowId = `mp-${m.id.replace(/[^a-z0-9-]/gi, "_")}-${uid}-${i}`;
+                return (
+                  <label key={m.id} className="mp-row" htmlFor={rowId}>
+                    <input id={rowId} type="checkbox" checked={value.includes(m.id)}
+                      onChange={() => toggle(m.id)} />
+                    <span className="mono">{m.id}</span>
+                    {m.family === "decision" && <span className="badge muted" title="decision models — advertised on /v1/systemone/models">clf</span>}
+                  </label>
+                );
+              })}
+            {totalMatches > filtered.length && (
               <div className="faint" style={{ padding: 8 }}>refine search — {filtered.length}+ matches</div>
             )}
           </div>

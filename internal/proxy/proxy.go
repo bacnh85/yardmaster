@@ -56,6 +56,7 @@ type Proxy struct {
 	// exhausted (server-computed from live quota reports). Nil = disabled —
 	// routing never consults quota state.
 	QuotaExhausted func(provider string) bool
+	costMu         sync.RWMutex // guards hot-reload swaps of Cost and QuotaExhausted
 
 	Active   Active
 	inflight atomic.Int64
@@ -102,7 +103,11 @@ func (p *Proxy) clientFor(pv *config.Provider) *http.Client {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	t := base.(*http.Transport).Clone()
+	bt, ok := base.(*http.Transport)
+	if !ok {
+		bt = http.DefaultTransport.(*http.Transport)
+	}
+	t := bt.Clone()
 	u, err := url.Parse(pv.ProxyURL)
 	if err != nil {
 		// Validate rejects unparseable proxy_url; keep dispatch alive anyway
@@ -110,9 +115,91 @@ func (p *Proxy) clientFor(pv *config.Provider) *http.Client {
 		return p.Client
 	}
 	t.Proxy = http.ProxyURL(u)
-	c := &http.Client{Transport: t}
+	c := &http.Client{Transport: t, CheckRedirect: safeUpstreamRedirect}
 	actual, _ := p.proxyClients.LoadOrStore(key, c)
 	return actual.(*http.Client)
+}
+
+// SetCost swaps the model pricing callback safely across live requests.
+func (p *Proxy) SetCost(fn func(string) config.Cost) {
+	p.costMu.Lock()
+	p.Cost = fn
+	p.costMu.Unlock()
+}
+
+// HasCost reports whether a pricing callback is configured.
+func (p *Proxy) HasCost() bool {
+	p.costMu.RLock()
+	ok := p.Cost != nil
+	p.costMu.RUnlock()
+	return ok
+}
+
+// CostFor returns the configured per-token cost for model.
+func (p *Proxy) CostFor(model string) config.Cost {
+	p.costMu.RLock()
+	fn := p.Cost
+	p.costMu.RUnlock()
+	if fn == nil {
+		return config.Cost{}
+	}
+	return fn(model)
+}
+
+// SetQuotaExhausted swaps the quota-exhausted hook safely across live requests.
+func (p *Proxy) SetQuotaExhausted(fn func(string) bool) {
+	p.costMu.Lock()
+	p.QuotaExhausted = fn
+	p.costMu.Unlock()
+}
+
+func (p *Proxy) isQuotaExhausted(provider string) bool {
+	p.costMu.RLock()
+	fn := p.QuotaExhausted
+	p.costMu.RUnlock()
+	return fn != nil && fn(provider)
+}
+
+// PruneProxyClients drops cached per-provider proxy HTTP clients whose
+// (name, proxy_url) pair is no longer configured, closing their idle pools.
+func (p *Proxy) PruneProxyClients(providers []*config.Provider) {
+	want := make(map[string]bool, len(providers))
+	for _, pv := range providers {
+		if pv != nil && pv.ProxyURL != "" {
+			want[pv.Name+"\x00"+pv.ProxyURL] = true
+		}
+	}
+	p.proxyClients.Range(func(k, v any) bool {
+		ks, _ := k.(string)
+		if !want[ks] {
+			p.proxyClients.Delete(k)
+			if cl, ok := v.(*http.Client); ok && cl != nil {
+				if tr, ok := cl.Transport.(*http.Transport); ok {
+					tr.CloseIdleConnections()
+				}
+			}
+		}
+		return true
+	})
+}
+
+func safeUpstreamRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 3 {
+		return errors.New("too many redirects")
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return errors.New("unsupported redirect scheme")
+	}
+	if len(via) > 0 {
+		orig := via[0].URL
+		if !strings.EqualFold(req.URL.Host, orig.Host) {
+			return errors.New("refusing cross-host upstream redirect")
+		}
+		if orig.Scheme == "https" && req.URL.Scheme != "https" {
+			return errors.New("refusing https-to-http upstream redirect")
+		}
+	}
+	return nil
 }
 
 // NewProxy builds the proxy with a tuned shared transport.
@@ -123,7 +210,7 @@ func NewProxy(reg *provider.Registry, st *store.Store, costFn func(string) confi
 	t.ForceAttemptHTTP2 = true
 	p := &Proxy{
 		Reg:    reg,
-		Client: &http.Client{Transport: t},
+		Client: &http.Client{Transport: t, CheckRedirect: safeUpstreamRedirect},
 		Store:  st,
 		Cost:   costFn,
 		Cd:     provider.NewCooldowns(),
@@ -174,12 +261,14 @@ func (a *Active) Done(id string) {
 	delete(a.m, id)
 	a.mu.Unlock()
 }
-func (a *Active) List() []*ActiveEntry {
+func (a *Active) List() []ActiveEntry {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	out := make([]*ActiveEntry, 0, len(a.m))
+	out := make([]ActiveEntry, 0, len(a.m))
 	for _, e := range a.m {
-		out = append(out, e)
+		if e != nil {
+			out = append(out, *e)
+		}
 	}
 	return out
 }
@@ -421,10 +510,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 		}
 
 		// Skip cooling connections before taking a dispatch limiter ticket.
-		limKey := tgt.APIKey
-		if tgt.AuthType == "oauth" {
-			limKey = "oauth:" + tgt.AcctName
-		}
+		limKey := cooldownKey(tgt)
 		if p.targetCooling(tgt) {
 			if tgt.AuthType == "oauth" {
 				lastErr = fmt.Sprintf("%s: account %s cooling down", tgt.Provider.Name, tgt.AcctName)
@@ -537,8 +623,8 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 		rec.TTFTms = float64(ttft.Milliseconds())
 		rec.QueueMs = float64(queueDur.Milliseconds())
 		rec.TokIn, rec.TokOut, rec.CacheRead, rec.CacheWrt = usage.In, usage.Out, usage.CacheR, usage.CacheW
-		if p.Cost != nil {
-			c := p.Cost(reqModel) // combo dispatch: price the natural model, not combo/<name>
+		if p.HasCost() {
+			c := p.CostFor(reqModel) // combo dispatch: price the natural model, not combo/<name>
 			rec.CostUSD = costFor(tgt, c, usage)
 		}
 		forwarded = true
@@ -552,11 +638,8 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 		// main loop: dispatch throttle, combo model override, natural-model
 		// pricing.
 		fmt.Printf("all targets quota-exhausted, attempting %s anyway (fail-open)\n", quotaSkipped.Provider.Name)
-		qLimKey := quotaSkipped.APIKey
+		qLimKey := cooldownKey(quotaSkipped)
 		observed.wait, observed.failOpen = 0, true
-		if quotaSkipped.AuthType == "oauth" {
-			qLimKey = "oauth:" + quotaSkipped.AcctName
-		}
 		if lim := p.Reg.Limiter(quotaSkipped.Provider, qLimKey); lim != nil {
 			w0 := time.Now()
 			if err := lim.Wait(r.Context()); err != nil {
@@ -579,7 +662,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 					p.Pool.MarkResult(quotaSkipped.Provider.Name, quotaSkipped.AcctName, 200, "") // reset cooldown ladder
 				}
 				if p.Cd != nil {
-					p.Cd.Reset(quotaSkipped.Provider.Name, quotaSkipped.APIKey)
+					p.Cd.Reset(quotaSkipped.Provider.Name, qLimKey)
 				}
 				rec.Provider = quotaSkipped.Provider.Name
 				rec.Attempts = 1
@@ -594,8 +677,8 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 				rec.TTFTms = float64(ttft.Milliseconds())
 				rec.QueueMs = float64(queueDur.Milliseconds())
 				rec.TokIn, rec.TokOut, rec.CacheRead, rec.CacheWrt = usage.In, usage.Out, usage.CacheR, usage.CacheW
-				if p.Cost != nil {
-					rec.CostUSD = costFor(quotaSkipped, p.Cost(qReqModel), usage)
+				if p.HasCost() {
+					rec.CostUSD = costFor(quotaSkipped, p.CostFor(qReqModel), usage)
 				}
 				forwarded = true
 			} else if err == nil {
@@ -613,9 +696,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, clientWire string)
 				}
 				if p.Cd != nil {
 					if resp.StatusCode == 429 {
-						p.Cd.Mark429(quotaSkipped.Provider.Name, quotaSkipped.APIKey, resp.Header.Get("Retry-After"))
+						p.Cd.Mark429(quotaSkipped.Provider.Name, qLimKey, resp.Header.Get("Retry-After"))
 					} else if resp.StatusCode == 500 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 || resp.StatusCode == 529 {
-						p.Cd.MarkFail(quotaSkipped.Provider.Name, quotaSkipped.APIKey)
+						p.Cd.MarkFail(quotaSkipped.Provider.Name, qLimKey)
 					}
 				}
 			} else {
@@ -1238,6 +1321,24 @@ func (p *Proxy) opencodeSession(k string) string {
 	return actual.(string)
 }
 
+func cooldownStaticKey(apiKey string) string {
+	if apiKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(apiKey))
+	return "sha256:" + hex.EncodeToString(sum[:8])
+}
+
+func cooldownKey(tgt *provider.Target) string {
+	if tgt == nil {
+		return ""
+	}
+	if tgt.AuthType == "oauth" {
+		return "oauth:" + tgt.AcctName
+	}
+	return cooldownStaticKey(tgt.APIKey)
+}
+
 // SetAuth applies the wire-appropriate static-key auth headers (x-api-key +
 // anthropic-version for the anthropic wire, x-goog-api-key for the gemini
 // wire, Bearer otherwise).
@@ -1284,7 +1385,7 @@ func (p *Proxy) CountTokens(ctx context.Context, body []byte) (int, bool) {
 		if tgt.Provider.Wire != WireAnthropic {
 			continue // only a same-wire anthropic upstream can count natively
 		}
-		if p.Cd != nil && p.Cd.Cooling(tgt.Provider.Name, tgt.APIKey) {
+		if p.Cd != nil && p.Cd.Cooling(tgt.Provider.Name, cooldownKey(tgt)) {
 			continue // skip cooled keys — but never MARK, this path is advisory
 		}
 		reqModel := model
@@ -1505,14 +1606,14 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, clientWire strin
 		if !stream {
 			// non-stream: buffer the (bounded) body so cost headers ride the
 			// same response — usage is known before any byte is written
-			b, err := io.ReadAll(resp.Body)
+			b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 			if err != nil {
 				p.writeError(w, clientWire, 502, "upstream read: "+err.Error())
 				return Usage{Estimate: true}, sinceT(r, firstTouch)
 			}
 			touch()
 			u := ParseUsageJSON(clientWire, b)
-			p.setNonStreamUsageHeaders(w, reqModel, u)
+			p.setNonStreamUsageHeaders(w, tgt, reqModel, u)
 			w.WriteHeader(resp.StatusCode)
 			w.Write(b)
 			return u, sinceT(r, firstTouch)
@@ -1589,12 +1690,10 @@ func setCostHeaders(h http.Header, costUSD float64, cacheRead int) {
 
 // setNonStreamUsageHeaders writes cost/cache headers for a completed
 // non-streaming response, pricing the natural model like store accounting.
-func (p *Proxy) setNonStreamUsageHeaders(w http.ResponseWriter, reqModel string, u Usage) {
+func (p *Proxy) setNonStreamUsageHeaders(w http.ResponseWriter, tgt *provider.Target, reqModel string, u Usage) {
 	var cost float64
-	if p.Cost != nil {
-		c := p.Cost(reqModel)
-		cost = float64(u.In)/1e6*c.Input + float64(u.Out)/1e6*c.Output +
-			float64(u.CacheR)/1e6*c.CacheRead + float64(u.CacheW)/1e6*c.CacheWrite
+	if p.HasCost() {
+		cost = costFor(tgt, p.CostFor(reqModel), u)
 	}
 	setCostHeaders(w.Header(), cost, u.CacheR)
 }
@@ -2227,7 +2326,7 @@ func (p *Proxy) forwardTranslateFull(w http.ResponseWriter, r *http.Request, cli
 	// decision headers before any WriteHeader; cost/cache ride the same block
 	// since usage is fully known on this buffered path
 	p.setDecisionHeaders(w, tgt, upModel, attempt)
-	p.setNonStreamUsageHeaders(w, reqModel, usage)
+	p.setNonStreamUsageHeaders(w, tgt, reqModel, usage)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	w.Write(b)
@@ -2321,8 +2420,19 @@ func asUsageMap(v any) map[string]any {
 }
 
 func copyHeaders(w http.ResponseWriter, resp *http.Response) {
+	connTokens := map[string]bool{}
+	for _, v := range resp.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				connTokens[strings.ToLower(t)] = true
+			}
+		}
+	}
 	h := w.Header()
 	for k, vv := range resp.Header {
+		if connTokens[strings.ToLower(k)] || isStrippedUpstreamHeader(k) {
+			continue
+		}
 		skip := false
 		for _, hp := range hopHeaders {
 			if strings.EqualFold(k, hp) {
@@ -2336,6 +2446,12 @@ func copyHeaders(w http.ResponseWriter, resp *http.Response) {
 			}
 		}
 	}
+}
+
+func isStrippedUpstreamHeader(k string) bool {
+	return strings.EqualFold(k, "Set-Cookie") ||
+		strings.EqualFold(k, "WWW-Authenticate") ||
+		strings.EqualFold(k, "Strict-Transport-Security")
 }
 
 func init() {

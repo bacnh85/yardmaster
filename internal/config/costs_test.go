@@ -32,3 +32,17 @@ func TestOpenAIModelsAreCosted(t *testing.T) {
 		t.Errorf("unknown model must price at zero, got %+v", got)
 	}
 }
+
+func TestCostForLongestPrefixDeterministic(t *testing.T) {
+	c := &Config{}
+	wantGLM := *DefaultCosts["glm-5.3-flash"]
+	wantGPT := *DefaultCosts["gpt-5-mini"]
+	for i := 0; i < 50; i++ {
+		if got := c.CostFor("glm-5.3-flash-2026"); got != wantGLM {
+			t.Fatalf("iter %d CostFor(glm-5.3-flash-2026) = %+v, want %+v", i, got, wantGLM)
+		}
+		if got := c.CostFor("gpt-5-mini-2026"); got != wantGPT {
+			t.Fatalf("iter %d CostFor(gpt-5-mini-2026) = %+v, want %+v", i, got, wantGPT)
+		}
+	}
+}

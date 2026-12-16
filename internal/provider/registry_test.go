@@ -2,6 +2,7 @@ package provider
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bacnh85/yardmaster/internal/config"
 )
@@ -277,5 +278,32 @@ func TestCollidingPrefixDisabledSibling(t *testing.T) {
 	tgts := reg.Resolve("openrouter/deepseek/deepseek-chat", []string{"*"})
 	if len(tgts) != 1 || names(tgts)[0] != "or-main" {
 		t.Fatalf("bare-curated sibling behind disabled full-id sibling: got %v", names(tgts))
+	}
+}
+
+func TestRegistryLimiterRebuildsOnPaceChange(t *testing.T) {
+	p0 := &config.Provider{Name: "p0", DispatchIntervalMS: 200, DispatchBurst: 0}
+	p1 := &config.Provider{Name: "p", DispatchIntervalMS: 200, DispatchBurst: 1}
+	p2 := &config.Provider{Name: "p", DispatchIntervalMS: 10, DispatchBurst: 4}
+	reg := New(&config.Config{Providers: []*config.Provider{p0, p1}})
+
+	if a, b := reg.Limiter(p0, "k0"), reg.Limiter(p0, "k0"); a == nil || a != b {
+		t.Fatalf("expected DispatchBurst=0 to reuse cached limiter, got %p vs %p", a, b)
+	}
+
+	l1 := reg.Limiter(p1, "k1")
+	if l1 == nil || !l1.PaceMatches(200*time.Millisecond, 1) {
+		t.Fatalf("initial limiter mismatch: %+v", l1)
+	}
+
+	l2 := reg.Limiter(p2, "k1")
+	if l2 == l1 || !l2.PaceMatches(10*time.Millisecond, 4) {
+		t.Fatalf("expected rebuilt limiter after pace change, got same=%v", l2 == l1)
+	}
+
+	// Reload with dispatch pacing disabled prunes cached limiters.
+	reg.Reload(&config.Config{Providers: []*config.Provider{{Name: "p", DispatchIntervalMS: 0}}})
+	if _, ok := reg.limiters.Load("p:k1"); ok {
+		t.Fatal("limiter not pruned when pacing disabled on reload")
 	}
 }

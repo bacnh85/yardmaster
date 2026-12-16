@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { get, post, put, RouteRow, type SSOConfigView, type SSODiscoveryResult } from "../api";
 import { copyText } from "../clipboard";
 import { ErrorBanner, PageHead, Skeleton, toast } from "../components";
@@ -84,7 +84,17 @@ export function SettingsTab() {
   const [ssoTesting, setSsoTesting] = useState(false);
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
+  const [msgErr, setMsgErr] = useState(false);
   const [busy, setBusy] = useState(false);
+  const mountedRef = useRef(true);
+  const ssoTestSeq = useRef(0);
+  const msgTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    mountedRef.current = false;
+    ssoTestSeq.current++;
+    if (msgTimer.current) clearTimeout(msgTimer.current);
+  }, []);
 
   const load = () => get("config").then((c: Cfg) => {
     setCfg(c);
@@ -100,13 +110,29 @@ export function SettingsTab() {
   const reload = async () => {
     setBusy(true);
     setMsg("");
+    setMsgErr(false);
+    if (msgTimer.current) {
+      clearTimeout(msgTimer.current);
+      msgTimer.current = null;
+    }
     try {
-      const r = await fetch("/admin/api/reload", { method: "POST" });
-      setMsg(r.ok ? "config reloaded" : "reload failed");
-      if (r.ok) load();
+      await post("reload");
+      if (!mountedRef.current) return;
+      setMsg("config reloaded");
+      setMsgErr(false);
+      toast("config reloaded");
+      await load();
+    } catch (e: unknown) {
+      if (!mountedRef.current) return;
+      const m = String(e instanceof Error ? e.message : e) || "reload failed";
+      setMsg(m);
+      setMsgErr(true);
+      toast(m, "err");
     } finally {
-      setBusy(false);
-      setTimeout(() => setMsg(""), 3000);
+      if (mountedRef.current) {
+        setBusy(false);
+        msgTimer.current = setTimeout(() => { setMsg(""); setMsgErr(false); msgTimer.current = null; }, 3000);
+      }
     }
   };
 
@@ -138,16 +164,17 @@ export function SettingsTab() {
   const patchSso = (patch: Partial<SSODraft>) => setSso((prev) => ({ ...prev, ...patch }));
 
   const testSsoDiscovery = async () => {
+    const seq = ++ssoTestSeq.current;
     setSsoTesting(true);
     setSsoTestErr("");
     setSsoTestRes(null);
     try {
       const res = await post("sso/test", { issuer_url: sso.issuer_url }) as SSODiscoveryResult;
-      setSsoTestRes(res);
+      if (seq === ssoTestSeq.current) setSsoTestRes(res);
     } catch (e) {
-      setSsoTestErr(String(e instanceof Error ? e.message : e));
+      if (seq === ssoTestSeq.current) setSsoTestErr(String(e instanceof Error ? e.message : e));
     } finally {
-      setSsoTesting(false);
+      if (seq === ssoTestSeq.current) setSsoTesting(false);
     }
   };
 
@@ -329,6 +356,8 @@ export function SettingsTab() {
                   <input id="sso-issuer" className="mono" style={{ flex: 1 }} value={sso.issuer_url}
                     placeholder="https://id.example.com"
                     onChange={(e) => {
+                      ssoTestSeq.current++;
+                      setSsoTesting(false);
                       setSsoTestRes(null);
                       setSsoTestErr("");
                       patchSso({ issuer_url: e.target.value });
@@ -352,7 +381,7 @@ export function SettingsTab() {
               </div>
               <div className="field">
                 <label htmlFor="sso-client-secret">client secret</label>
-                <input id="sso-client-secret" type="password" className="mono" value={sso.client_secret}
+                <input id="sso-client-secret" type="password" autoComplete="new-password" className="mono" value={sso.client_secret}
                   placeholder={secretPlaceholder}
                   onChange={(e) => patchSso({ client_secret: e.target.value, clear_client_secret: false })} />
                 {cfg.sso?.client_secret_from_env && (
@@ -377,7 +406,7 @@ export function SettingsTab() {
                   <span className="faint">Callback URL:</span>
                   <code className="mono">{callbackHint}</code>
                   <button className="btn" type="button" style={{ padding: "2px 8px", fontSize: 12 }}
-                    onClick={() => copyText(callbackHint).then(() => toast("callback URL copied")).catch(() => {})}>
+                    onClick={() => copyText(callbackHint).then(() => toast("callback URL copied")).catch(() => toast("could not copy callback URL", "err"))}>
                     Copy
                   </button>
                 </div>
@@ -485,7 +514,7 @@ export function SettingsTab() {
               <span><span className="muted">providers:</span> {cfg.providers?.length ?? 0}</span>
               <span className="spacer" />
               <button className="btn primary" onClick={reload} disabled={busy}>{busy ? "reloading…" : "Reload config"}</button>
-              {msg && <span className="badge ok">{msg}</span>}
+              {msg && <span className={`badge ${msgErr ? "danger" : "ok"}`}>{msg}</span>}
             </div>
             <pre className="mono config-pre">{JSON.stringify(cfg, null, 2)}</pre>
             <div className="faint">keys are redacted. edit config.yaml on disk, then Reload. SIGHUP also reloads. dashboard edits (keys, providers, routes) rewrite config.yaml — comments in it are not preserved.</div>

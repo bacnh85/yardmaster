@@ -1,6 +1,7 @@
+import { useState } from "react";
 import { get, fmtResetIn, fmtTok, fmtUSD, type QuotaAccount, type QuotaGroup, type QuotaWindow } from "../api";
 import { useApi, usePoll } from "../hooks";
-import { Empty, ErrorBanner, PageHead } from "../components";
+import { Empty, ErrorBanner, PageHead, toast } from "../components";
 
 /** Percent used of a usage window (0 when absent/uncapped). */
 export const pct = (w?: QuotaWindow) => (!w || w.cap <= 0 ? 0 : Math.min(100, Math.round((w.used / w.cap) * 100)));
@@ -113,12 +114,24 @@ export function QuotaTable({ accounts }: { accounts: QuotaAccount[] }) {
 export function QuotaTab() {
   const { data, error, loading, reload } = useApi<{ quotas: QuotaGroup[] }>("quota");
   usePoll(reload, 30000);
+  const [refreshing, setRefreshing] = useState(false);
   const quotas = data?.quotas ?? [];
+  const refreshNow = async () => {
+    setRefreshing(true);
+    try {
+      await get("quota?refresh=1");
+      reload();
+    } catch (e: unknown) {
+      toast(String(e instanceof Error ? e.message : e) || "quota refresh failed", "err");
+    } finally {
+      setRefreshing(false);
+    }
+  };
   return (
     <>
       <PageHead title="Quota" desc="Provider subscription usage windows per account">
-        <button className="btn sm" title="bypass the 60s server cache"
-          onClick={() => { get("quota?refresh=1").then(reload).catch(reload); }}>refresh</button>
+        <button className="btn sm" title="bypass the 60s server cache" disabled={refreshing}
+          onClick={refreshNow}>{refreshing ? "refreshing…" : "refresh"}</button>
       </PageHead>
       {error && <ErrorBanner msg={error} onRetry={reload} />}
       {loading && quotas.length === 0 && <div className="faint" style={{ padding: 8 }}>loading…</div>}

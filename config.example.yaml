@@ -1,5 +1,5 @@
 # yardmaster config — copy to config.yaml and fill in your keys.
-listen: ":8787"
+listen: "127.0.0.1:8787"         # use ":8787" for LAN/Docker (requires strong admin_password or SSO)
 db_path: "yardmaster.db"
 # retention_days: 7          # prune requests older than N days (hourly); 0/absent = keep forever
 admin_password: "change-me"        # dashboard + admin API

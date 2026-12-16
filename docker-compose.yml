@@ -5,7 +5,7 @@ services:
     image: ghcr.io/bacnh85/yardmaster:latest
     container_name: yardmaster
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     volumes:
       # errors clearly if config.yaml is missing, instead of docker creating a directory
       - type: bind

@@ -37,6 +37,31 @@ func TestSourceExhaustedLimitedNoWindows(t *testing.T) {
 	}
 }
 
+func TestSourceExhaustedAnyWindowPerAccount(t *testing.T) {
+	// Single account with 5h exceeded blocks immediately even when weekly has headroom.
+	g := ProviderQuota{
+		Source: "zai",
+		Accounts: []QuotaAccount{{
+			Label:    "acct-a",
+			FiveHour: &QuotaWindow{Used: 100, Cap: 100, Exceeded: true},
+			Weekly:   &QuotaWindow{Used: 10, Cap: 100, Exceeded: false},
+		}},
+	}
+	if !sourceExhausted(g) {
+		t.Fatal("exceeded 5h window on sole account must mark source exhausted")
+	}
+
+	// Second healthy account keeps the source routable.
+	g.Accounts = append(g.Accounts, QuotaAccount{
+		Label:    "acct-b",
+		FiveHour: &QuotaWindow{Used: 1, Cap: 100, Exceeded: false},
+		Weekly:   &QuotaWindow{Used: 1, Cap: 100, Exceeded: false},
+	})
+	if sourceExhausted(g) {
+		t.Fatal("second non-exceeded account must keep source routable")
+	}
+}
+
 // M4: the background refresher — not the test calling cachedQuotaReport —
 // must populate the exhausted set within one tick of a limited report.
 func TestStartQuotaRefresher(t *testing.T) {

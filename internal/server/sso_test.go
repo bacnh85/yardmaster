@@ -613,6 +613,7 @@ func TestSSOSessionSurvivesRestartAndLogout(t *testing.T) {
 	// Logout clears memory + SQLite and returns configured logout_url.
 	reqLogout, _ := http.NewRequest("POST", ts2.URL+"/admin/api/logout", nil)
 	reqLogout.AddCookie(adminCookie)
+	reqLogout.Header.Set("Origin", ts2.URL)
 	rLogout, err := http.DefaultClient.Do(reqLogout)
 	if err != nil {
 		t.Fatal(err)
@@ -773,6 +774,7 @@ func TestSSODisablePasswordLoginAndSettingsAPI(t *testing.T) {
 		"clear_client_secret": true
 	}`))
 	clearPut.AddCookie(adminCookie)
+	clearPut.Header.Set("Origin", ts.URL)
 	rClear, err := http.DefaultClient.Do(clearPut)
 	if err != nil {
 		t.Fatal(err)
@@ -972,6 +974,7 @@ func TestSSOBreakGlassReloadAndSessionRevocation(t *testing.T) {
 		"disable_password_login": false
 	}`))
 	reqReenable.AddCookie(ssoCookie)
+	reqReenable.Header.Set("Origin", ts.URL)
 	rRefused, _ := http.DefaultClient.Do(reqReenable)
 	rRefused.Body.Close()
 	if rRefused.StatusCode != 400 {

@@ -43,12 +43,31 @@ func New(cfg *config.Config) *Registry {
 	return &Registry{cfg: cfg, generation: 1}
 }
 
-// Reload swaps the config atomically (hot reload).
+// Reload swaps the config atomically (hot reload) and prunes limiters for
+// removed or newly unthrottled providers.
 func (r *Registry) Reload(cfg *config.Config) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.cfg = cfg
 	r.generation++
+	r.mu.Unlock()
+
+	paced := map[string]bool{}
+	if cfg != nil {
+		for _, p := range cfg.Providers {
+			if p.DispatchIntervalMS > 0 {
+				paced[p.Name] = true
+			}
+		}
+	}
+	r.limiters.Range(func(k, _ any) bool {
+		ks, _ := k.(string)
+		if i := strings.IndexByte(ks, ':'); i >= 0 {
+			if !paced[ks[:i]] {
+				r.limiters.Delete(k)
+			}
+		}
+		return true
+	})
 }
 
 func (r *Registry) Config() *config.Config {
@@ -482,6 +501,18 @@ func (r *Registry) Limiter(p *config.Provider, apiKey string) *auth.Limiter {
 		if cached, ok2 := l.(*auth.Limiter); ok2 && cached.PaceMatches(want.interval, want.burst) {
 			return cached
 		}
+		// Config pace changed: atomically swap the existing entry (LoadOrStore would keep the stale limiter).
+		fresh := auth.NewLimiter(want.interval, want.burst)
+		if r.limiters.CompareAndSwap(key, l, fresh) {
+			return fresh
+		}
+		if winner, ok2 := r.limiters.Load(key); ok2 {
+			if cached, ok3 := winner.(*auth.Limiter); ok3 && cached.PaceMatches(want.interval, want.burst) {
+				return cached
+			}
+		}
+		r.limiters.Store(key, fresh)
+		return fresh
 	}
 	actual, _ := r.limiters.LoadOrStore(key, auth.NewLimiter(want.interval, want.burst))
 	return actual.(*auth.Limiter)

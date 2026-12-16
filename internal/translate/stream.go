@@ -14,18 +14,69 @@ type Event struct {
 type OAI2AnthStream struct {
 	model     string
 	started   bool
-	openBlock int          // index of currently open block, -1 = none
-	blockIdx  int          // next block index (monotonic)
-	blockKind byte         // 't' text, 'k' thinking, 'u' tool
-	toolOpen  map[int]bool // openai tool index -> open
-	usageIn   int
-	usageOut  int
-	finish    string
-	id        string
+	openBlock int         // index of currently open non-tool block, -1 = none
+	blockIdx  int         // next block index (monotonic)
+	blockKind byte        // 't' text, 'k' thinking, 'u' tool
+	toolBlock   map[int]int // openai tool index -> anthropic content block index
+	openTools   []int       // open tool block indices waiting to stop until tool phase ends
+	rawPromptIn int         // raw prompt_tokens (cache-inclusive) for idempotent subtraction
+	usageIn     int
+	usageOut    int
+	cacheR      int
+	cacheW      int
+	finish      string
+	id          string
 }
 
 func NewOAI2AnthStream(model string) *OAI2AnthStream {
-	return &OAI2AnthStream{model: model, toolOpen: map[int]bool{}, openBlock: -1}
+	return &OAI2AnthStream{model: model, toolBlock: map[int]int{}, openBlock: -1}
+}
+
+func (t *OAI2AnthStream) consumeUsage(u map[string]any) {
+	if u == nil {
+		return
+	}
+	if _, ok := u["prompt_tokens"]; ok {
+		t.rawPromptIn = asInt(u["prompt_tokens"])
+	}
+	if _, ok := u["completion_tokens"]; ok {
+		t.usageOut = asInt(u["completion_tokens"])
+	}
+	cr := 0
+	if d := asMap(u["prompt_tokens_details"]); d != nil {
+		cr = asInt(d["cached_tokens"])
+	}
+	if cr == 0 {
+		cr = asInt(u["prompt_cache_hit_tokens"])
+	}
+	if cr == 0 {
+		cr = asInt(u["cache_read_tokens"])
+	}
+	if cr == 0 {
+		cr = asInt(u["cache_read_input_tokens"])
+	}
+	if cr > 0 {
+		t.cacheR = cr
+	}
+	t.usageIn = max(0, t.rawPromptIn-t.cacheR)
+	cw := asInt(u["cache_write_tokens"])
+	if cw == 0 {
+		cw = asInt(u["cache_creation_input_tokens"])
+	}
+	if cw > 0 {
+		t.cacheW = cw
+	}
+}
+
+func (t *OAI2AnthStream) startUsage() map[string]any {
+	u := map[string]any{"input_tokens": t.usageIn, "output_tokens": 0}
+	if t.cacheR > 0 {
+		u["cache_read_input_tokens"] = t.cacheR
+	}
+	if t.cacheW > 0 {
+		u["cache_creation_input_tokens"] = t.cacheW
+	}
+	return u
 }
 
 func (t *OAI2AnthStream) start() []Event {
@@ -38,7 +89,7 @@ func (t *OAI2AnthStream) start() []Event {
 			"message": map[string]any{
 				"id": t.id, "type": "message", "role": "assistant", "model": t.model,
 				"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
-				"usage": map[string]any{"input_tokens": t.usageIn, "output_tokens": 0},
+				"usage": t.startUsage(),
 			},
 		},
 	}}
@@ -67,8 +118,12 @@ func (t *OAI2AnthStream) blockStart(btype string) Event {
 }
 
 func (t *OAI2AnthStream) blockDelta(delta map[string]any) Event {
+	return t.blockDeltaAt(t.openBlock, delta)
+}
+
+func (t *OAI2AnthStream) blockDeltaAt(index int, delta map[string]any) Event {
 	return Event{Name: "content_block_delta", Data: map[string]any{
-		"type": "content_block_delta", "index": t.openBlock, "delta": delta,
+		"type": "content_block_delta", "index": index, "delta": delta,
 	}}
 }
 
@@ -83,21 +138,23 @@ func (t *OAI2AnthStream) closeOpen() (out []Event) {
 		out = append(out, t.blockStop(t.openBlock))
 		t.openBlock = -1
 	}
+	for _, idx := range t.openTools {
+		out = append(out, t.blockStop(idx))
+	}
+	t.openTools = nil
+	clear(t.toolBlock)
+	t.blockKind = 0
 	return
 }
 
 // Chunk consumes one openai chunk (parsed data line). Returns anthropic events.
 func (t *OAI2AnthStream) Chunk(chunk map[string]any) []Event {
 	var out []Event
-	if !t.started {
-		if u := asMap(chunk["usage"]); u != nil {
-			t.usageIn = asInt(u["prompt_tokens"])
-		}
-		out = append(out, t.start()...)
-	}
 	if u := asMap(chunk["usage"]); u != nil {
-		t.usageIn = asInt(u["prompt_tokens"])
-		t.usageOut = asInt(u["completion_tokens"])
+		t.consumeUsage(u)
+	}
+	if !t.started {
+		out = append(out, t.start()...)
 	}
 	choices := asSlice(chunk["choices"])
 	if len(choices) == 0 {
@@ -114,7 +171,11 @@ func (t *OAI2AnthStream) Chunk(chunk map[string]any) []Event {
 	if delta == nil {
 		return out
 	}
-	if rc := asString(delta["reasoning_content"]); rc != "" {
+	rc := asString(delta["reasoning_content"])
+	if rc == "" {
+		rc = asString(delta["reasoning"])
+	}
+	if rc != "" {
 		if t.openBlock < 0 || t.blockKind != 'k' {
 			out = append(out, t.closeOpen()...)
 			out = append(out, t.blockStart("thinking"))
@@ -137,20 +198,25 @@ func (t *OAI2AnthStream) Chunk(chunk map[string]any) []Event {
 		}
 		idx := asInt(tcm["index"])
 		fn := asMap(tcm["function"])
-		if _, open := t.toolOpen[idx]; !open {
-			out = append(out, t.closeOpen()...)
-			t.toolOpen[idx] = true
+		if _, open := t.toolBlock[idx]; !open {
+			if t.openBlock >= 0 && t.blockKind != 'u' {
+				out = append(out, t.closeOpen()...)
+			}
 			ev := t.blockStart("tool_use")
+			blkIdx := t.openBlock
+			t.openBlock = -1 // keep tool blocks open until tool phase closes or Finish runs
+			t.toolBlock[idx] = blkIdx
+			t.openTools = append(t.openTools, blkIdx)
 			cb := ev.Data["content_block"].(map[string]any)
 			cb["id"] = asString(tcm["id"])
 			if fn != nil {
-				cb["name"] = fn["name"]
+				cb["name"] = asString(fn["name"])
 			}
 			out = append(out, ev)
 		}
 		if fn != nil {
 			if args := asString(fn["arguments"]); args != "" {
-				out = append(out, t.blockDelta(map[string]any{
+				out = append(out, t.blockDeltaAt(t.toolBlock[idx], map[string]any{
 					"type": "input_json_delta", "partial_json": args}))
 			}
 		}
@@ -169,10 +235,17 @@ func (t *OAI2AnthStream) Finish() []Event {
 	if t.finish != "" {
 		stop = StopOAIToAnth(t.finish)
 	}
+	usage := map[string]any{"output_tokens": t.usageOut, "input_tokens": t.usageIn}
+	if t.cacheR > 0 {
+		usage["cache_read_input_tokens"] = t.cacheR
+	}
+	if t.cacheW > 0 {
+		usage["cache_creation_input_tokens"] = t.cacheW
+	}
 	out = append(out, Event{Name: "message_delta", Data: map[string]any{
 		"type":  "message_delta",
 		"delta": map[string]any{"stop_reason": stop, "stop_sequence": nil},
-		"usage": map[string]any{"output_tokens": t.usageOut, "input_tokens": t.usageIn},
+		"usage": usage,
 	}})
 	out = append(out, Event{Name: "message_stop", Data: map[string]any{"type": "message_stop"}})
 	return out

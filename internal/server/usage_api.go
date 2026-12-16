@@ -224,17 +224,28 @@ func (s *Server) providerReachable(cfg *config.Config, p *config.Provider, allow
 
 // routeAdmitsAllow mirrors Resolve's model filter for one route: the route
 // fires when ANY model id it can match is admitted by the key's allow list.
-// Match patterns are exact ids or suffix-"*" prefixes (matchRoute), so the
-// set overlap test is: prefix candidates by pattern length (a longer pattern
-// cannot match inside a shorter one's extent), then prefix-match either way.
+// Match patterns are exact ids or suffix-"*" prefixes (matchRoute).
 func routeAdmitsAllow(match string, allow []string) bool {
+	matchPre, matchWild := strings.CutSuffix(match, "*")
 	for _, pat := range allow {
-		a, b := match, pat
-		if len(b) > len(a) {
-			a, b = b, a
-		}
-		if strings.HasPrefix(a, b) {
-			return true
+		patPre, patWild := strings.CutSuffix(pat, "*")
+		switch {
+		case !matchWild && !patWild:
+			if match == pat {
+				return true
+			}
+		case matchWild && !patWild:
+			if strings.HasPrefix(pat, matchPre) {
+				return true
+			}
+		case !matchWild && patWild:
+			if strings.HasPrefix(match, patPre) {
+				return true
+			}
+		default:
+			if strings.HasPrefix(matchPre, patPre) || strings.HasPrefix(patPre, matchPre) {
+				return true
+			}
 		}
 	}
 	return false

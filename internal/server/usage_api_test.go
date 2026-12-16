@@ -535,3 +535,24 @@ func TestUsagePermissionEdit(t *testing.T) {
 		t.Errorf("unknown key edit: %d %s", resp.StatusCode, b)
 	}
 }
+
+func TestRouteAdmitsAllowOverlap(t *testing.T) {
+	if routeAdmitsAllow("gpt-5", []string{"gpt-5-mini"}) {
+		t.Fatal("exact pattern gpt-5 must not overlap exact allow gpt-5-mini")
+	}
+	if routeAdmitsAllow("gpt-5-mini", []string{"gpt-5"}) {
+		t.Fatal("exact pattern gpt-5-mini must not overlap exact allow gpt-5")
+	}
+	if !routeAdmitsAllow("gpt-5*", []string{"gpt-5-mini"}) {
+		t.Fatal("wildcard route gpt-5* must admit exact allow gpt-5-mini")
+	}
+	if !routeAdmitsAllow("gpt-5-mini", []string{"gpt-5*"}) {
+		t.Fatal("exact route gpt-5-mini must be admitted by wildcard allow gpt-5*")
+	}
+	if !routeAdmitsAllow("gpt-5*", []string{"gpt-5-mini*"}) {
+		t.Fatal("overlapping wildcards gpt-5* and gpt-5-mini* must match")
+	}
+	if !routeAdmitsAllow("claude-sonnet", []string{"*"}) {
+		t.Fatal("wildcard * must admit every route")
+	}
+}

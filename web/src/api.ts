@@ -7,11 +7,15 @@ const j = async (r: Response) => {
   return r.json();
 };
 
-const send = (method: string) => (path: string, body?: unknown) =>
+const send = (method: string) => (path: string, body?: unknown, signal?: AbortSignal) =>
   fetch(`/admin/api/${path}`, {
     method,
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    headers: {
+      "X-Yardmaster-CSRF": "1",
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   }).then(j);
 
 export const post = send("POST");
@@ -21,7 +25,7 @@ export const del = send("DELETE");
 export async function login(password: string) {
   const r = await fetch("/admin/api/login", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Yardmaster-CSRF": "1" },
     body: JSON.stringify({ password }),
   });
   if (r.status === 429) throw new Error("too many failed login attempts — try again later");
@@ -31,7 +35,8 @@ export async function login(password: string) {
   return r.json();
 }
 
-export const get = (path: string) => fetch(`/admin/api/${path}`).then(j);
+export const get = (path: string, signal?: AbortSignal) =>
+  fetch(`/admin/api/${path}`, signal ? { signal } : undefined).then(j);
 
 export interface AuthUser {
   name: string;
@@ -84,7 +89,10 @@ export async function authStatus(): Promise<AuthStatus> {
 }
 
 export async function logout(): Promise<{ ok: boolean; logout_url?: string }> {
-  const r = await fetch("/admin/api/logout", { method: "POST" });
+  const r = await fetch("/admin/api/logout", {
+    method: "POST",
+    headers: { "X-Yardmaster-CSRF": "1" },
+  });
   if (!r.ok) throw new Error((await r.text()) || `http ${r.status}`);
   return r.json();
 }
@@ -131,6 +139,10 @@ export interface ProviderRow {
   start_plan?: boolean; // absent from older servers → prefill degrades to false
   extra_headers?: Record<string, string> | null;
   body_overrides?: Record<string, unknown> | null;
+  proxy_url?: string;
+  body_overrides_mode?: string;
+  headers_timeout_s?: number;
+  skip_when_exhausted?: boolean;
   connections: { label: string; suffix: string; disabled?: boolean }[];
   accounts: { name: string; kind: string; disabled: boolean; expires_at: number; state?: string; last_error?: string }[];
 }

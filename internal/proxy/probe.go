@@ -126,8 +126,8 @@ func (p *Proxy) Probe(ctx context.Context, name, model string, messages []ChatMe
 		Text: text, TokIn: usage.In, TokOut: usage.Out,
 		TTFTms: float64(ttft.Milliseconds()), DurMs: float64(time.Since(start).Milliseconds()),
 	}
-	if p.Cost != nil {
-		c := p.Cost(model)
+	if p.HasCost() {
+		c := p.CostFor(model)
 		out.CostUSD = float64(usage.In)/1e6*c.Input + float64(usage.Out)/1e6*c.Output
 	}
 	return out, nil

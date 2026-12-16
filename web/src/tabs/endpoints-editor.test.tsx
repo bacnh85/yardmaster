@@ -89,14 +89,14 @@ describe("key dialog model picker", () => {
 
   it("defaults to all models; search + exact pick + pattern land in the POST body", () => {
     openAdd();
-    const all = document.querySelector("#mp-all") as HTMLInputElement;
+    const all = document.querySelector('input[id^="mp-all"]') as HTMLInputElement;
     expect(all.checked).toBe(true);
     expect(document.querySelector(".mp-list")).toBeNull(); // list hidden while all-models
 
     toggleBox(all);
     // unchecking leaves all-mode for real: checkbox off + list visible + hint
     // (computed-only checkbox was idempotent — [] and ["*"] both render "all")
-    expect((document.querySelector("#mp-all") as HTMLInputElement).checked).toBe(false);
+    expect((document.querySelector('input[id^="mp-all"]') as HTMLInputElement).checked).toBe(false);
     expect(document.querySelector(".mp-list")).not.toBeNull();
     // unselected hint states the all-models coercion
     expect(document.body.textContent).toContain("no models selected — saving will share all models (*)");
@@ -140,7 +140,7 @@ describe("key dialog model picker", () => {
   it("all-models key edits to [] and PUT coerces explicitly to *", () => {
     // key with allow ["*"] renders the toggle on; saving sends ["*"]
     openEdit("allkey");
-    expect((document.querySelector("#mp-all") as HTMLInputElement).checked).toBe(true);
+    expect((document.querySelector('input[id^="mp-all"]') as HTMLInputElement).checked).toBe(true);
     submit(document.querySelector(".modal form") as HTMLFormElement);
     expect(put_).toMatchObject({ allow: ["*"] });
   });
@@ -149,8 +149,8 @@ describe("key dialog model picker", () => {
     openEdit("allkey"); // draft allow starts [] (["*"] normalized)
     // uncheck: leaves all-mode (list visible). allow stays unsubmitted-as-*:
     // empty draft still PUTs ["*"] — the * is never silently dropped.
-    toggleBox(document.querySelector("#mp-all") as HTMLInputElement);
-    expect((document.querySelector("#mp-all") as HTMLInputElement).checked).toBe(false);
+    toggleBox(document.querySelector('input[id^="mp-all"]') as HTMLInputElement);
+    expect((document.querySelector('input[id^="mp-all"]') as HTMLInputElement).checked).toBe(false);
     expect(document.querySelector(".mp-list")).not.toBeNull();
     submit(document.querySelector(".modal form") as HTMLFormElement);
     expect(put_).toMatchObject({ allow: ["*"] }); // empty selection → explicit all (server coercion preserved)
@@ -158,9 +158,9 @@ describe("key dialog model picker", () => {
 
   it("re-checking after unchecking restores all-mode", () => {
     openEdit("allkey");
-    toggleBox(document.querySelector("#mp-all") as HTMLInputElement); // off
-    toggleBox(document.querySelector("#mp-all") as HTMLInputElement); // on again
-    expect((document.querySelector("#mp-all") as HTMLInputElement).checked).toBe(true);
+    toggleBox(document.querySelector('input[id^="mp-all"]') as HTMLInputElement); // off
+    toggleBox(document.querySelector('input[id^="mp-all"]') as HTMLInputElement); // on again
+    expect((document.querySelector('input[id^="mp-all"]') as HTMLInputElement).checked).toBe(true);
     expect(document.querySelector(".mp-list")).toBeNull();
   });
 });

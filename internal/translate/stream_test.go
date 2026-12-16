@@ -2,6 +2,7 @@ package translate
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -249,5 +250,101 @@ func TestAnth2OAI_ZaiStreamUsage(t *testing.T) {
 	in, out, cr, _ := tr.Usage()
 	if in != 27 || out != 8 || cr != 2688 {
 		t.Fatalf("tracker: %d %d %d", in, out, cr)
+	}
+}
+
+func TestOAI2Anth_ParallelToolCallsReasoningAndCacheTokens(t *testing.T) {
+	tr := NewOAI2AnthStream("gpt-5")
+	var evs []Event
+	evs = append(evs, tr.Chunk(mustJSON(t, `{"choices":[{"delta":{"reasoning":"hmm"}}]}`))...)
+	evs = append(evs, tr.Chunk(mustJSON(t, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"f0","arguments":""}},{"index":1,"id":"c1","function":{"name":"f1","arguments":""}}]}}]}`))...)
+	evs = append(evs, tr.Chunk(mustJSON(t, `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}},{"index":1,"function":{"arguments":"{\"b\":2}"}}]}}],"finish_reason":"tool_calls","usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":60},"cache_write_tokens":15}}`))...)
+	evs = append(evs, tr.Finish()...)
+
+	var thinking strings.Builder
+	argsByIdx := map[int]string{}
+	blockIDByIdx := map[int]string{}
+	stopped := map[int]bool{}
+	var finalUsage map[string]any
+	for _, ev := range evs {
+		switch ev.Name {
+		case "content_block_start":
+			cb := ev.Data["content_block"].(map[string]any)
+			if cb["type"] == "tool_use" {
+				blockIDByIdx[ev.Data["index"].(int)] = cb["id"].(string)
+			}
+		case "content_block_delta":
+			idx := ev.Data["index"].(int)
+			if stopped[idx] {
+				t.Fatalf("received content_block_delta for index %d after content_block_stop", idx)
+			}
+			d := ev.Data["delta"].(map[string]any)
+			switch d["type"] {
+			case "thinking_delta":
+				thinking.WriteString(d["thinking"].(string))
+			case "input_json_delta":
+				argsByIdx[idx] += d["partial_json"].(string)
+			}
+		case "content_block_stop":
+			stopped[ev.Data["index"].(int)] = true
+		case "message_delta":
+			finalUsage = ev.Data["usage"].(map[string]any)
+		}
+	}
+	if !stopped[1] || !stopped[2] {
+		t.Fatalf("expected both tool blocks stopped, got %+v", stopped)
+	}
+	if thinking.String() != "hmm" {
+		t.Fatalf("thinking delta = %q, want hmm", thinking.String())
+	}
+	if blockIDByIdx[1] != "c0" || blockIDByIdx[2] != "c1" {
+		t.Fatalf("tool block indices unexpected: %+v", blockIDByIdx)
+	}
+	if argsByIdx[1] != `{"a":1}` || argsByIdx[2] != `{"b":2}` {
+		t.Fatalf("parallel tool args crossed streams: %+v", argsByIdx)
+	}
+	if finalUsage["input_tokens"] != 40 || finalUsage["output_tokens"] != 20 ||
+		finalUsage["cache_read_input_tokens"] != 60 || finalUsage["cache_creation_input_tokens"] != 15 {
+		t.Fatalf("unexpected usage: %+v", finalUsage)
+	}
+}
+
+func TestOAI2Anth_PhaseTransitionReusesToolIndexAndIdempotentCacheUsage(t *testing.T) {
+	tr := NewOAI2AnthStream("gpt-5")
+	var evs []Event
+	// Chunk 1 carries prompt_tokens + cached_tokens upfront
+	evs = append(evs, tr.Chunk(mustJSON(t, `{"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":40}},"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"f0","arguments":"{}"}}]}}]}`))...)
+	// Phase transition: text closes tool block 0 and starts text block 1
+	evs = append(evs, tr.Chunk(mustJSON(t, `{"choices":[{"delta":{"content":"mid"}}]}`))...)
+	// Phase transition back to tool_calls reusing OpenAI tool index 0 -> must open fresh block 2 (not write to stopped block 0)
+	evs = append(evs, tr.Chunk(mustJSON(t, `{"usage":{"completion_tokens":12,"prompt_tokens_details":{"cached_tokens":40}},"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"f1","arguments":"{\"x\":1}"}}]}}],"finish_reason":"tool_calls"}`))...)
+	evs = append(evs, tr.Finish()...)
+
+	stopped := map[int]bool{}
+	toolStarts := 0
+	var finalUsage map[string]any
+	for _, ev := range evs {
+		switch ev.Name {
+		case "content_block_start":
+			cb := ev.Data["content_block"].(map[string]any)
+			if cb["type"] == "tool_use" {
+				toolStarts++
+			}
+		case "content_block_delta":
+			idx := ev.Data["index"].(int)
+			if stopped[idx] {
+				t.Fatalf("delta emitted on stopped block %d", idx)
+			}
+		case "content_block_stop":
+			stopped[ev.Data["index"].(int)] = true
+		case "message_delta":
+			finalUsage = ev.Data["usage"].(map[string]any)
+		}
+	}
+	if toolStarts != 2 {
+		t.Fatalf("expected 2 distinct tool_use starts across phases, got %d", toolStarts)
+	}
+	if finalUsage["input_tokens"] != 60 || finalUsage["output_tokens"] != 12 || finalUsage["cache_read_input_tokens"] != 40 {
+		t.Fatalf("usage double-subtracted or wrong: %+v", finalUsage)
 	}
 }

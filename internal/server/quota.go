@@ -772,8 +772,18 @@ func (s *Server) buildQuotaReport() []ProviderQuota {
 		pq      *ProviderQuota
 		fetched map[string]bool // key text → already fetched (wire entries share accounts)
 	}
+	type fetchJob struct {
+		group  *groupT
+		slot   int
+		src    string
+		origin string
+		host   string
+		key    string
+		label  string
+	}
 	groups := map[string]*groupT{}
 	var order []string
+	var jobs []fetchJob
 	for _, p := range s.Proxy.Reg.Config().Providers {
 		src := quotaSource(p.BaseURL)
 		if src == "" || p.Disabled {
@@ -815,36 +825,64 @@ func (s *Server) buildQuotaReport() []ProviderQuota {
 				continue
 			}
 			g.fetched[key] = true
-			var acct *QuotaAccount
-			var err error
-			switch src {
-			case "deepseek":
-				acct, err = fetchDeepSeekQuota(context.Background(), origin, key)
-			case "zai":
-				if u.Host == "zcode.z.ai" {
-					acct, err = fetchZaiStartQuota(context.Background(), origin, key)
-				} else {
-					acct, err = fetchZaiQuota(context.Background(), origin, key)
-				}
-			case "opencode":
-				acct, err = fetchOpencodeQuota(context.Background(), origin, key)
-			case "openrouter":
-				acct, err = fetchOpenRouterQuota(context.Background(), origin, key)
-			case "ollama":
-				acct, err = fetchOllamaQuota(context.Background(), origin, key)
-			default:
-				acct, err = fetchCommandCodeQuota(context.Background(), origin, key)
-			}
-			if acct == nil {
-				acct = &QuotaAccount{}
-			}
-			acct.Label = p.Auth.KeyLabel(i)
-			acct.Suffix = suffix(key)
-			if err != nil {
-				acct.Err = err.Error()
-			}
-			g.pq.Accounts = append(g.pq.Accounts, *acct)
+			slot := len(g.pq.Accounts)
+			g.pq.Accounts = append(g.pq.Accounts, QuotaAccount{})
+			jobs = append(jobs, fetchJob{
+				group:  g,
+				slot:   slot,
+				src:    src,
+				origin: origin,
+				host:   u.Host,
+				key:    key,
+				label:  p.Auth.KeyLabel(i),
+			})
 		}
+	}
+
+	if len(jobs) > 0 {
+		const maxQuotaConcurrency = 8
+		sem := make(chan struct{}, maxQuotaConcurrency)
+		var wg sync.WaitGroup
+		for _, job := range jobs {
+			wg.Add(1)
+			go func(j fetchJob) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				var acct *QuotaAccount
+				var err error
+				switch j.src {
+				case "deepseek":
+					acct, err = fetchDeepSeekQuota(ctx, j.origin, j.key)
+				case "zai":
+					if j.host == "zcode.z.ai" {
+						acct, err = fetchZaiStartQuota(ctx, j.origin, j.key)
+					} else {
+						acct, err = fetchZaiQuota(ctx, j.origin, j.key)
+					}
+				case "opencode":
+					acct, err = fetchOpencodeQuota(ctx, j.origin, j.key)
+				case "openrouter":
+					acct, err = fetchOpenRouterQuota(ctx, j.origin, j.key)
+				case "ollama":
+					acct, err = fetchOllamaQuota(ctx, j.origin, j.key)
+				default:
+					acct, err = fetchCommandCodeQuota(ctx, j.origin, j.key)
+				}
+				if acct == nil {
+					acct = &QuotaAccount{}
+				}
+				acct.Label = j.label
+				acct.Suffix = suffix(j.key)
+				if err != nil {
+					acct.Err = err.Error()
+				}
+				j.group.pq.Accounts[j.slot] = *acct
+			}(job)
+		}
+		wg.Wait()
 	}
 
 	now := time.Now()
@@ -914,38 +952,36 @@ func (s *Server) codexQuotaAccounts(pq *ProviderQuota, fetched map[string]bool, 
 var exhaustedMu sync.Mutex
 var exhaustedSet map[string]bool // config provider name → source exhausted
 
-// sourceExhausted reports whether a quota source is fully exhausted: at
-// least one account with a reported window, and EVERY window of EVERY
-// account Exceeded — or an account flagged Limited (no windows reported;
-// e.g. DeepSeek reports limited:true instead of window data). Accounts that
-// failed to report (error, no windows, not limited) contribute nothing —
-// unknown quota must not gate routing, so an all-error source is NOT
-// exhausted (fail open).
+// sourceExhausted reports whether a quota source is fully exhausted: at least
+// one reported account, and EVERY reported account is unusable (either any of its
+// reported quota windows is Exceeded, or it has no windows and Limited is true).
+// Accounts that failed to report (error, no windows, not limited) are treated
+// as unknown and fail open when all accounts lack data.
 func sourceExhausted(g ProviderQuota) bool {
-	anyWindows := false
+	reported := 0
 	for _, a := range g.Accounts {
-		has := false
+		hasWindows := false
+		acctExhausted := false
 		for _, w := range []*QuotaWindow{a.FiveHour, a.Weekly, a.Monthly} {
 			if w == nil {
 				continue
 			}
-			has = true
-			if !w.Exceeded {
-				return false // one open window: the source can still serve
+			hasWindows = true
+			if w.Exceeded {
+				acctExhausted = true
 			}
 		}
-		if has {
-			anyWindows = true
+		if hasWindows {
+			reported++
+			if !acctExhausted {
+				return false // one open account keeps the source routable
+			}
 		} else if a.Limited {
-			// no windows but explicitly Limited: the account is exhausted —
-			// this counts as a reported contribution (gates skip_when_exhausted)
-			anyWindows = true
+			// no windows but explicitly Limited: the account is exhausted
+			reported++
 		}
-		// an account with no windows and not limited is a fetch error / no
-		// data — unknown, never guessed. It cannot mark the source
-		// exhausted; if EVERY account is unknown, anyWindows stays false.
 	}
-	return anyWindows
+	return reported > 0
 }
 
 // storeExhaustedSet recomputes the exhausted-provider set from a fresh

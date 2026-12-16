@@ -3,6 +3,7 @@ package proxy
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/bacnh85/yardmaster/internal/config"
 	"github.com/bacnh85/yardmaster/internal/provider"
+	"github.com/bacnh85/yardmaster/internal/store"
 )
 
 // cooled static targets are skipped without an upstream call; the chain tail
@@ -187,5 +189,50 @@ func TestCooldownCredential401Breaker(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 || calls.Load() != n {
 		t.Fatalf("breaker did not cool 401 target: calls %d→%d status %d", n, calls.Load(), resp.StatusCode)
+	}
+}
+
+func TestCooldownPersistsHashedKeyNotRawSecret(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(429)
+	}))
+	defer up.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "cd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const secret = "sk-secret-key-must-never-hit-sqlite"
+	cfg := &config.Config{Providers: []*config.Provider{
+		{Name: "a", BaseURL: up.URL, Wire: "openai", Models: []string{"m"}, Auth: config.AuthConf{Keys: []string{secret}}},
+	}}
+	p := NewProxy(provider.New(cfg), st, nil)
+	ts := httptest.NewServer(http.HandlerFunc(p.ServeChat))
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL, "application/json", strings.NewReader(`{"model":"m","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("status = %d, want 429", resp.StatusCode)
+	}
+
+	rows, err := st.LoadCooldowns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("persisted rows = %d, want 1", len(rows))
+	}
+	if rows[0].Key == secret || strings.Contains(rows[0].Key, secret) {
+		t.Fatalf("persisted cooldown leaked raw API key: %q", rows[0].Key)
+	}
+	if !strings.HasPrefix(rows[0].Key, "sha256:") {
+		t.Fatalf("persisted cooldown key = %q, want sha256: prefix", rows[0].Key)
 	}
 }

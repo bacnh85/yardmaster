@@ -35,13 +35,28 @@ type Record struct {
 
 type Store struct {
 	db   *sql.DB
+	rdb  *sql.DB // concurrent read-only WAL pool (equals db for :memory:)
 	ch   chan *Record
 	wg   sync.WaitGroup
 	done chan struct{}
 }
 
+func (s *Store) readDB() *sql.DB {
+	if s.rdb != nil {
+		return s.rdb
+	}
+	return s.db
+}
+
+func sqliteDSN(path, pragmas string) string {
+	if strings.Contains(path, "?") {
+		return path + "&" + pragmas
+	}
+	return path + "?" + pragmas
+}
+
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
+	db, err := sql.Open("sqlite", sqliteDSN(path, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"))
 	if err != nil {
 		return nil, err
 	}
@@ -53,11 +68,27 @@ func Open(path string) (*Store, error) {
 		}
 	}
 	applyColumnMigrations(db)
-	s := &Store{db: db, ch: make(chan *Record, 4096), done: make(chan struct{})}
+	rdb := db
+	if path != "" && !strings.Contains(path, ":memory:") && !strings.Contains(path, "mode=memory") {
+		rdb, err = sql.Open("sqlite", sqliteDSN(path, "_pragma=busy_timeout(5000)&_pragma=query_only(ON)"))
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		rdb.SetMaxOpenConns(4)
+		if err := rdb.Ping(); err != nil {
+			rdb.Close()
+			db.Close()
+			return nil, err
+		}
+	}
+	s := &Store{db: db, rdb: rdb, ch: make(chan *Record, 4096), done: make(chan struct{})}
 	s.wg.Add(1)
 	go s.run()
 	// the DB holds oauth tokens — owner-only perms (best effort for pre-existing files)
 	_ = os.Chmod(path, 0o600)
+	_ = os.Chmod(path+"-wal", 0o600)
+	_ = os.Chmod(path+"-shm", 0o600)
 	return s, nil
 }
 
@@ -230,7 +261,7 @@ func (s *Store) LoadOAuth(providerName, acct string) (access, refresh string, ex
 	if s == nil {
 		return "", "", 0
 	}
-	err := s.db.QueryRow(`SELECT access_token, refresh_token, expires_at FROM oauth_tokens WHERE provider=? AND acct=?`,
+	err := s.readDB().QueryRow(`SELECT access_token, refresh_token, expires_at FROM oauth_tokens WHERE provider=? AND acct=?`,
 		providerName, acct).Scan(&access, &refresh, &expiresAt)
 	if err != nil {
 		return "", "", 0
@@ -300,7 +331,7 @@ func (s *Store) LoadCooldowns() ([]CooldownRow, error) {
 	if s == nil {
 		return nil, nil
 	}
-	rows, err := s.db.Query(`SELECT provider, key, reason, until FROM cooldowns`)
+	rows, err := s.readDB().Query(`SELECT provider, key, reason, until FROM cooldowns`)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +356,9 @@ func (s *Store) Close() error {
 	}
 	close(s.done)
 	s.wg.Wait()
+	if s.rdb != nil && s.rdb != s.db {
+		_ = s.rdb.Close()
+	}
 	return s.db.Close()
 }
 
@@ -376,7 +410,7 @@ func (s *Store) SummarySince(d time.Duration, bucket string) (*Summary, error) {
 	since := time.Now().Add(-d).UnixMilli()
 	sum := &Summary{Bucket: bucket}
 	var ttfts []float64
-	err := s.db.QueryRow(`SELECT COUNT(*),
+	err := s.readDB().QueryRow(`SELECT COUNT(*),
 			COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),0),
 			COALESCE(SUM(tok_in),0), COALESCE(SUM(tok_out),0),
 			COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
@@ -394,7 +428,7 @@ func (s *Store) SummarySince(d time.Duration, bucket string) (*Summary, error) {
 	// LatencyTab only ever asks for 24h. Same user-visible contract as an
 	// empty window: cards render "–".
 	if d <= 30*24*time.Hour {
-		rows, err := s.db.Query(`SELECT ttft_ms FROM requests WHERE ts >= ? AND ttft_ms > 0`, since)
+		rows, err := s.readDB().Query(`SELECT ttft_ms FROM requests WHERE ts >= ? AND ttft_ms > 0`, since)
 		if err != nil {
 			return nil, err
 		}
@@ -410,7 +444,7 @@ func (s *Store) SummarySince(d time.Duration, bucket string) (*Summary, error) {
 	}
 
 	group := bucketExpr(bucket)
-	rows, err := s.db.Query(`SELECT `+group+`, COUNT(*),
+	rows, err := s.readDB().Query(`SELECT `+group+`, COUNT(*),
 			SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),
 			COALESCE(SUM(tok_in),0), COALESCE(SUM(tok_out),0), COALESCE(SUM(cache_read),0), COALESCE(SUM(cost_usd),0)
 		FROM requests WHERE ts >= ? GROUP BY 1 ORDER BY 1`, since)
@@ -456,7 +490,7 @@ type ModelSeriesPoint struct {
 // top-models-over-time chart. TokIn stays cache-exclusive, matching SeriesPoint.
 func (s *Store) TimeSeriesByModel(d time.Duration, bucket string) ([]ModelSeriesPoint, error) {
 	since := time.Now().Add(-d).UnixMilli()
-	rows, err := s.db.Query(`SELECT `+bucketExpr(bucket)+`, model,
+	rows, err := s.readDB().Query(`SELECT `+bucketExpr(bucket)+`, model,
 			COALESCE(SUM(tok_in),0), COALESCE(SUM(tok_out),0), COALESCE(SUM(cost_usd),0)
 		FROM requests WHERE ts >= ? GROUP BY 1, 2 ORDER BY 1`, since)
 	if err != nil {
@@ -510,7 +544,7 @@ func (s *Store) Recent(limit int, before int64) ([]Row, error) {
 	}
 	q += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.readDB().Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -548,7 +582,7 @@ func (s *Store) BreakdownBy(col string, d time.Duration) ([]Breakdown, error) {
 		return nil, sql.ErrNoRows
 	}
 	since := time.Now().Add(-d).UnixMilli()
-	rows, err := s.db.Query(`SELECT `+col+`, COUNT(*),
+	rows, err := s.readDB().Query(`SELECT `+col+`, COUNT(*),
 			SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),
 			COALESCE(SUM(tok_in),0), COALESCE(SUM(tok_out),0), COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
 			COALESCE(SUM(CASE WHEN cache_read > 0 THEN 1 ELSE 0 END),0),
@@ -566,7 +600,7 @@ func (s *Store) BreakdownBy(col string, d time.Duration) ([]Breakdown, error) {
 		}
 	}
 	// ttft p50 per group (small scale: one extra query)
-	ttrows, err := s.db.Query(`SELECT `+col+`, ttft_ms FROM requests WHERE ts >= ? AND ttft_ms > 0`, since)
+	ttrows, err := s.readDB().Query(`SELECT `+col+`, ttft_ms FROM requests WHERE ts >= ? AND ttft_ms > 0`, since)
 	if err != nil {
 		return out, nil
 	}
@@ -607,7 +641,7 @@ type ComboUsageRow struct {
 // the member that served.
 func (s *Store) ComboUsageSince(d time.Duration) ([]ComboUsageRow, error) {
 	since := time.Now().Add(-d).UnixMilli()
-	rows, err := s.db.Query(`SELECT model, provider, COUNT(*),
+	rows, err := s.readDB().Query(`SELECT model, provider, COUNT(*),
 			SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),
 			COALESCE(SUM(tok_in),0), COALESCE(SUM(tok_out),0), COALESCE(SUM(cache_read),0),
 			COALESCE(SUM(cost_usd),0),
@@ -633,7 +667,7 @@ func (s *Store) ComboUsageSince(d time.Duration) ([]ComboUsageRow, error) {
 	if d > 30*24*time.Hour {
 		return out, nil
 	}
-	ttrows, err := s.db.Query(`SELECT model, provider, ttft_ms FROM requests WHERE ts >= ? AND model LIKE 'combo/%' AND ttft_ms > 0`, since)
+	ttrows, err := s.readDB().Query(`SELECT model, provider, ttft_ms FROM requests WHERE ts >= ? AND model LIKE 'combo/%' AND ttft_ms > 0`, since)
 	if err != nil {
 		return out, nil
 	}
@@ -680,7 +714,7 @@ type CacheTokenRow struct {
 
 func (s *Store) CacheTokensByModel(d time.Duration) ([]CacheTokenRow, error) {
 	since := time.Now().Add(-d).UnixMilli()
-	rows, err := s.db.Query(`SELECT model, COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+	rows, err := s.readDB().Query(`SELECT model, COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 		FROM requests WHERE ts >= ? GROUP BY model`, since)
 	if err != nil {
 		return nil, err
@@ -703,7 +737,7 @@ func (s *Store) KeyLastUsed() (map[string]int64, error) {
 	if s == nil {
 		return out, nil
 	}
-	rows, err := s.db.Query(`SELECT key_name, MAX(ts) FROM requests GROUP BY key_name`)
+	rows, err := s.readDB().Query(`SELECT key_name, MAX(ts) FROM requests GROUP BY key_name`)
 	if err != nil {
 		return nil, err
 	}
@@ -727,7 +761,7 @@ func (s *Store) MonthSpend(keyName string, sinceUnixMS int64) (float64, error) {
 		return 0, nil
 	}
 	var total float64
-	err := s.db.QueryRow(`SELECT COALESCE(SUM(cost_usd),0) FROM requests WHERE key_name=? AND ts>=?`,
+	err := s.readDB().QueryRow(`SELECT COALESCE(SUM(cost_usd),0) FROM requests WHERE key_name=? AND ts>=?`,
 		keyName, sinceUnixMS).Scan(&total)
 	return total, err
 }
@@ -773,7 +807,7 @@ func (s *Store) LoadAdminSession(tokenHash string) (AdminSession, bool, error) {
 	}
 	var out AdminSession
 	var expUnix int64
-	err := s.db.QueryRow(`SELECT token_hash, auth_type, subject, email, name, expires_at
+	err := s.readDB().QueryRow(`SELECT token_hash, auth_type, subject, email, name, expires_at
 		FROM admin_sessions WHERE token_hash = ?`, tokenHash).
 		Scan(&out.TokenHash, &out.AuthType, &out.Subject, &out.Email, &out.Name, &expUnix)
 	if err == sql.ErrNoRows {

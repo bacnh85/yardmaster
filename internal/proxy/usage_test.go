@@ -138,3 +138,20 @@ func TestUsageGemini(t *testing.T) {
 		t.Fatal("exact usage must not degrade to estimate")
 	}
 }
+
+func TestUsageTeeCapsOversizedLine(t *testing.T) {
+	tee := NewUsageTee("openai")
+	big := make([]byte, 2*1024*1024)
+	for i := range big {
+		big[i] = 'a'
+	}
+	tee.Write(big)
+	if len(tee.line) > maxUsageLineBytes {
+		t.Fatalf("tee.line grew to %d bytes (> %d)", len(tee.line), maxUsageLineBytes)
+	}
+	tee.Write([]byte("more\n"))
+	tee.Write([]byte(`data: {"usage":{"prompt_tokens":12,"completion_tokens":3}}` + "\n"))
+	if tee.usage.In != 12 || tee.usage.Out != 3 {
+		t.Fatalf("normal line after overflow failed to parse: %+v", tee.usage)
+	}
+}

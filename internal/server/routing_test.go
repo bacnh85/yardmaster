@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -99,5 +100,144 @@ func TestProviderDeleteTrimsRouteWeights(t *testing.T) {
 	}
 	if len(loaded.Routes) != 1 || len(loaded.Routes[0].Weights) != 1 {
 		t.Fatalf("reloaded routes wrong: %+v", loaded.Routes)
+	}
+}
+
+func TestProviderUpdatePreservesHiddenFields(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+	}))
+	defer up.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := &config.Config{
+		Listen: ":0",
+		Keys:   []*config.Key{{Key: "ar-agent", Name: "pi", Allow: []string{"*"}}},
+		Providers: []*config.Provider{
+			{
+				Name:              "p1",
+				BaseURL:           up.URL,
+				ProxyURL:          "http://127.0.0.1:8888",
+				Wire:              "openai",
+				Auth:              config.AuthConf{Keys: []string{"k1"}},
+				BodyOverridesMode: "override",
+				HeadersTimeoutS:   45,
+				SkipWhenExhausted: true,
+			},
+		},
+	}
+	b, _ := yaml.Marshal(cfg)
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Defaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := proxy.NewProxy(provider.New(cfg), st, cfg.CostFor)
+	srv := New(p, auth.NewKeyStore(cfg.Keys), st, cfgPath, "pw", "test")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest("PUT", ts.URL+"/admin/api/providers/p1", bytes.NewBufferString(`{"wire":"openai","base_url":"`+up.URL+`"}`))
+	req.SetBasicAuth("", "pw")
+	req.Header.Set("X-Yardmaster-CSRF", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("PUT providers/p1 status=%d", resp.StatusCode)
+	}
+
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := loaded.Providers[0]
+	if got.ProxyURL != "http://127.0.0.1:8888" || got.BodyOverridesMode != "override" || got.HeadersTimeoutS != 45 || !got.SkipWhenExhausted {
+		t.Fatalf("hidden provider fields clobbered: %+v", got)
+	}
+
+	getReq, _ := http.NewRequest("GET", ts.URL+"/admin/api/providers", nil)
+	getReq.SetBasicAuth("", "pw")
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer getResp.Body.Close()
+	var list struct {
+		Providers []struct {
+			ProxyURL          string `json:"proxy_url"`
+			BodyOverridesMode string `json:"body_overrides_mode"`
+			HeadersTimeoutS   int    `json:"headers_timeout_s"`
+			SkipWhenExhausted bool   `json:"skip_when_exhausted"`
+		} `json:"providers"`
+	}
+	if err := json.NewDecoder(getResp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Providers) != 1 || list.Providers[0].ProxyURL != "http://127.0.0.1:8888" ||
+		list.Providers[0].BodyOverridesMode != "override" || list.Providers[0].HeadersTimeoutS != 45 ||
+		!list.Providers[0].SkipWhenExhausted {
+		t.Fatalf("GET providers missing fields: %+v", list.Providers)
+	}
+}
+
+func TestRoutingUpdatePreservesAffinity(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := &config.Config{
+		Listen: ":0",
+		Keys:   []*config.Key{{Key: "ar-agent", Name: "pi", Allow: []string{"*"}}},
+		Routing: config.Routing{
+			Strategy: "priority",
+			Rotation: "first",
+			Affinity: &config.Affinity{Enabled: true, TTLS: 1800, Header: "x-conv-id"},
+		},
+	}
+	b, _ := yaml.Marshal(cfg)
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Defaults()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := proxy.NewProxy(provider.New(cfg), st, cfg.CostFor)
+	srv := New(p, auth.NewKeyStore(cfg.Keys), st, cfgPath, "pw", "test")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest("PUT", ts.URL+"/admin/api/routing", bytes.NewBufferString(`{"strategy":"weighted-rr","rotation":"round_robin"}`))
+	req.SetBasicAuth("", "pw")
+	req.Header.Set("X-Yardmaster-CSRF", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("PUT routing status=%d", resp.StatusCode)
+	}
+
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Routing.Strategy != "weighted-rr" || loaded.Routing.Rotation != "round_robin" {
+		t.Fatalf("routing fields not updated: %+v", loaded.Routing)
+	}
+	if loaded.Routing.Affinity == nil || !loaded.Routing.Affinity.Enabled || loaded.Routing.Affinity.TTLS != 1800 || loaded.Routing.Affinity.Header != "x-conv-id" {
+		t.Fatalf("routing affinity clobbered: %+v", loaded.Routing.Affinity)
 	}
 }

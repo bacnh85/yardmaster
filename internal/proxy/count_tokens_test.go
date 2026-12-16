@@ -74,7 +74,7 @@ func TestCountTokensUpstreamErrorNoCooldownMark(t *testing.T) {
 	if n, ok := p.CountTokens(context.Background(), []byte(countTokensBody)); ok {
 		t.Fatalf("CountTokens = (%d, true), want ok=false on 500", n)
 	}
-	if p.Cd.Cooling("p", "sk") {
+	if p.Cd.Cooling("p", cooldownStaticKey("sk")) {
 		t.Fatal("500 marked the key cooling — advisory path must never trip breakers")
 	}
 }
@@ -123,7 +123,7 @@ func TestCountTokensCooledTargetSkipped(t *testing.T) {
 		{Name: "p", BaseURL: up.URL, Wire: "anthropic", Models: []string{"m"},
 			Auth: config.AuthConf{Type: "static", Keys: []string{"sk-hot", "sk-cold"}}}}}
 	p := NewProxy(provider.New(cfg), nil, nil)
-	p.Cd.Mark429("p", "sk-hot", "60") // rotation tries this key first — must be skipped, not marked again
+	p.Cd.Mark429("p", cooldownStaticKey("sk-hot"), "60") // rotation tries this key first — must be skipped, not marked again
 
 	n, ok := p.CountTokens(context.Background(), []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
 	if !ok || n != 7 {
@@ -132,7 +132,7 @@ func TestCountTokensCooledTargetSkipped(t *testing.T) {
 	if atomic.LoadInt32(&calls) != 1 {
 		t.Fatalf("upstream calls = %d, want 1", atomic.LoadInt32(&calls))
 	}
-	if !p.Cd.Cooling("p", "sk-hot") || p.Cd.Cooling("p", "sk-cold") {
+	if !p.Cd.Cooling("p", cooldownStaticKey("sk-hot")) || p.Cd.Cooling("p", cooldownStaticKey("sk-cold")) {
 		t.Fatal("cooldown marks changed on the advisory path")
 	}
 }

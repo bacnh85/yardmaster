@@ -409,3 +409,21 @@ func TestAnthropicRespToOpenAI_CreatedNumeric(t *testing.T) {
 		t.Fatalf("created must be a positive integer, got %s", b)
 	}
 }
+
+func TestOpenAIReqToAnthropic_DeveloperRole(t *testing.T) {
+	req := mustJSON(t, `{
+		"model": "claude-sonnet-5",
+		"messages": [
+			{"role": "developer", "content": "Follow security rules."},
+			{"role": "user", "content": "hi"}
+		]
+	}`)
+	out := OpenAIReqToAnthropic(req, Options{})
+	if sys, _ := out["system"].(string); sys != "Follow security rules." {
+		t.Fatalf("developer message not promoted to system: %v", out["system"])
+	}
+	msgs, _ := out["messages"].([]any)
+	if len(msgs) != 1 || asString(asMap(msgs[0])["role"]) != "user" {
+		t.Fatalf("unexpected messages: %v", msgs)
+	}
+}

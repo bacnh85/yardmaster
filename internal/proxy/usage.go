@@ -25,12 +25,15 @@ func (u Usage) Estimated() Usage {
 	return Usage{In: u.estBytes / 4, Out: 0, Estimate: true}
 }
 
+const maxUsageLineBytes = 1 << 20
+
 // UsageTee incrementally parses SSE lines out of a raw byte stream to extract
 // usage without buffering or blocking the stream.
 type UsageTee struct {
-	wire  string
-	line  []byte
-	usage Usage
+	wire         string
+	line         []byte
+	lineOverflow bool
+	usage        Usage
 }
 
 func NewUsageTee(wire string) *UsageTee {
@@ -42,12 +45,26 @@ func (t *UsageTee) Write(p []byte) {
 	for len(p) > 0 {
 		i := indexByte(p, '\n')
 		if i < 0 {
-			t.line = append(t.line, p...)
+			if !t.lineOverflow {
+				if len(t.line)+len(p) > maxUsageLineBytes {
+					t.lineOverflow = true
+					t.line = t.line[:0]
+				} else {
+					t.line = append(t.line, p...)
+				}
+			}
 			return
 		}
-		t.line = append(t.line, p[:i]...)
-		t.consumeLine()
-		t.line = t.line[:0]
+		if t.lineOverflow {
+			t.lineOverflow = false
+			t.line = t.line[:0]
+		} else if len(t.line)+i > maxUsageLineBytes {
+			t.line = t.line[:0]
+		} else {
+			t.line = append(t.line, p[:i]...)
+			t.consumeLine()
+			t.line = t.line[:0]
+		}
 		p = p[i+1:]
 	}
 }
@@ -178,7 +195,10 @@ func openaiCacheRead(u map[string]any) int {
 	if v := num(u["prompt_cache_hit_tokens"]); v > 0 {
 		return v
 	}
-	return num(u["cache_read_tokens"])
+	if v := num(u["cache_read_tokens"]); v > 0 {
+		return v
+	}
+	return num(u["cache_read_input_tokens"])
 }
 
 // applyOpenAIUsage fills usage from an openai chat-chunk usage object.
@@ -197,6 +217,9 @@ func applyOpenAIUsage(usage *Usage, u map[string]any) {
 		usage.In = max(0, usage.In-usage.CacheR)
 	}
 	usage.CacheW = num(u["cache_write_tokens"])
+	if usage.CacheW == 0 {
+		usage.CacheW = num(u["cache_creation_input_tokens"])
+	}
 }
 
 // Usage returns the parsed usage (with estimate fallback) — call after the

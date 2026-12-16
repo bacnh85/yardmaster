@@ -644,4 +644,38 @@ describe("openai / openai-codex wiring", () => {
     expect(accountProbeIndex(row, "second")).toBe(1);
     expect(accountProbeIndex(row, "disabled")).toBe(-1);
   });
+
+  it("round-trips proxy_url, body_overrides_mode, headers_timeout_s, and skip_when_exhausted", () => {
+    const row: ProviderRow = {
+      ...baseRow,
+      proxy_url: "socks5://127.0.0.1:1080",
+      body_overrides_mode: "override",
+      headers_timeout_s: 45,
+      skip_when_exhausted: true,
+    };
+    const f = rowToForm(row);
+    expect(f.proxy_url).toBe("socks5://127.0.0.1:1080");
+    expect(f.body_overrides_mode).toBe("override");
+    expect(f.headers_timeout_s).toBe(45);
+    expect(f.skip_when_exhausted).toBe(true);
+
+    const formBody = providerBody(f);
+    expect(formBody.proxy_url).toBe("socks5://127.0.0.1:1080");
+    expect(formBody.body_overrides_mode).toBe("override");
+    expect(formBody.headers_timeout_s).toBe(45);
+    expect(formBody.skip_when_exhausted).toBe(true);
+
+    const updBody = providerUpdateBody(row, ["m1"]);
+    expect(updBody.proxy_url).toBe("socks5://127.0.0.1:1080");
+    expect(updBody.body_overrides_mode).toBe("override");
+    expect(updBody.headers_timeout_s).toBe(45);
+    expect(updBody.skip_when_exhausted).toBe(true);
+
+    // "fill" normalizes to "" for the select dropdown, and editing sends {} to clear overrides.
+    const fillForm = rowToForm({ ...baseRow, body_overrides_mode: "fill" });
+    expect(fillForm.body_overrides_mode).toBe("");
+    const editCleared = providerBody(fillForm, { editing: true });
+    expect(editCleared.extra_headers).toEqual({});
+    expect(editCleared.body_overrides).toEqual({});
+  });
 });

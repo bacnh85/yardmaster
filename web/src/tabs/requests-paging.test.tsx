@@ -78,7 +78,7 @@ describe("RequestsTab lazy paging", () => {
   });
 
   it("stops at a short page and says so", async () => {
-    get.mockImplementation(async () => ({ requests: page(4900, 5) }));
+    get.mockImplementationOnce(async () => ({ requests: page(4900, 5) }));
     await act(async () => root?.render(<RequestsTab />));
     await scroll();
     expect(models()).toHaveLength(PAGE + 5);
@@ -86,5 +86,43 @@ describe("RequestsTab lazy paging", () => {
     const calls = get.mock.calls.length;
     await scroll(); // the observer must be gone
     expect(get).toHaveBeenCalledTimes(calls);
+  });
+
+  it("filters rows by query and status filter and toggles pause", async () => {
+    await act(async () => root?.render(<RequestsTab />));
+    expect(models()).toHaveLength(PAGE);
+
+    const search = document.querySelector('input[type="search"]') as HTMLInputElement;
+    const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    await act(async () => {
+      proto?.set?.call(search, "m5000");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(models()).toEqual(["m5000"]);
+
+    const sel = document.querySelector('select[aria-label="status filter"]') as HTMLSelectElement;
+    await act(async () => {
+      sel.value = "5xx";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(models()).toEqual([]);
+
+    const pauseBtn = [...document.querySelectorAll("button")].find((b) => b.textContent === "Pause live") as HTMLButtonElement;
+    expect(pauseBtn).toBeTruthy();
+    await act(async () => { pauseBtn.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    expect(pauseBtn.textContent).toBe("Resume live");
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Clearing filters back to visible rows must re-attach the IntersectionObserver so paging still works.
+    await act(async () => {
+      sel.value = "all";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      proto?.set?.call(search, "");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(models()).toHaveLength(PAGE);
+    await scroll();
+    expect(get).toHaveBeenCalledWith(`requests?limit=${PAGE}&before=4901`);
+    expect(models()).toHaveLength(2 * PAGE);
   });
 });

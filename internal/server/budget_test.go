@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -330,4 +331,36 @@ func TestBudgetCacheInvalidatedOnDelete(t *testing.T) {
 	if e, ok := srv.budgets.spend["del"]; ok {
 		t.Fatalf("cache entry survived delete-path invalidate: %+v", e)
 	}
+}
+
+func TestBudgetCacheConcurrentSafe(t *testing.T) {
+	_, st := budgetHarness(t, []*config.Key{
+		{Key: "ar-conc", Name: "conc", Allow: []string{"*"}, MonthlyUSD: 10},
+	})
+	srv := New(nil, nil, st, "", "secretpw", "test")
+	seedSpend(t, st, "conc", 1.5)
+
+	var wg sync.WaitGroup
+	since := monthStartUnixMS()
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				if (id+j)%7 == 0 {
+					srv.budgetInvalidate("conc")
+				}
+				spent, err := srv.monthSpendCached("conc", since)
+				if err != nil {
+					t.Errorf("monthSpendCached: %v", err)
+					return
+				}
+				if spent != 1.5 {
+					t.Errorf("spent = %v, want 1.5", spent)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }
