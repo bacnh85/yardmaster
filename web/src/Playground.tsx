@@ -35,7 +35,11 @@ export function Playground({ targets, model, onModel }: {
   const [keyIndex, setKeyIndex] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => { abortRef.current?.abort(); }, []);
+  const rafRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+  }, []);
 
   const effProvider = targets.some((t) => t.provider === provider) ? provider : target?.provider ?? "";
   const effTarget = targets.find((t) => t.provider === effProvider);
@@ -50,6 +54,17 @@ export function Playground({ targets, model, onModel }: {
   // the provider's exposed list — keep it selectable so the picker shows it
   const opts = model === "" || modelOptions.includes(model) ? modelOptions : [model, ...modelOptions];
 
+  const scrollToBottom = () => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const el = listRef.current;
+      if (!el) return;
+      if (typeof el.scrollTo === "function") el.scrollTo({ top: el.scrollHeight });
+      else el.scrollTop = el.scrollHeight;
+    });
+  };
+
   const send = async () => {
     const text = input.trim();
     if (!text || busy || !model || !effProvider) return;
@@ -59,7 +74,7 @@ export function Playground({ targets, model, onModel }: {
     const messages = [...thread.current, { role: "user" as const, text }];
     thread.current = messages;
     setInput(""); setBusy(true); setErr(""); setVer((v) => v + 1);
-    requestAnimationFrame(() => listRef.current?.scrollTo({ top: listRef.current.scrollHeight }));
+    scrollToBottom();
     try {
       const single = messages.length === 1 && messages[0].role === "user";
       const body = single
@@ -78,7 +93,7 @@ export function Playground({ targets, model, onModel }: {
       if (abortRef.current === ctrl) abortRef.current = null;
       setBusy(false);
       setVer((v) => v + 1);
-      requestAnimationFrame(() => listRef.current?.scrollTo({ top: listRef.current.scrollHeight }));
+      scrollToBottom();
     }
   };
 
